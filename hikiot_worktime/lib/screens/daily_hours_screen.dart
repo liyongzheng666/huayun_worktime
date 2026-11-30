@@ -17,7 +17,9 @@ import '../services/token_expired_service.dart';
 import '../utils/work_time_calculator.dart';
 import '../widgets/collapsed_target_goal.dart';
 import '../utils/haptic_utils.dart';
+import '../utils/calendar_mark_merge.dart';
 import '../utils/date_helper.dart';
+import '../utils/smart_day_type_helper.dart';
 import '../utils/target_progress_helper.dart';
 import '../widgets/home_button.dart';
 import '../widgets/percentage_pill.dart';
@@ -93,8 +95,83 @@ class DailyHoursScreenState extends State<DailyHoursScreen>
     _loadPinnedTarget();
     if (widget.autoLoad) {
       _loadDailyData();
+    } else {
+      unawaited(_warmUpFromLocalCache());
     }
     _checkAndShowOnboarding(); // 检查新手引导
+  }
+
+  /// 冷启动预热：只读本地缓存先渲染首帧，绝不触发网络或影响正式启动流程。
+  Future<void> _warmUpFromLocalCache() async {
+    if (_dailyLoadSeq > 0 || _dayData != null || _attendanceData != null) {
+      return;
+    }
+    final date = _selectedDate;
+    try {
+      final teamNo = await _storage.loadTeamNo();
+      if (!mounted ||
+          teamNo == null ||
+          _dailyLoadSeq > 0 ||
+          _dayData != null ||
+          _attendanceData != null) {
+        return;
+      }
+      final monthKey = DateHelper.formatMonth(date);
+      final dateKey = DateHelper.formatDate(date);
+      final monthlyData = await _storage.loadMonthlyData(teamNo, monthKey);
+      if (monthlyData == null) return;
+      final marks = await _storage.loadCalendarMarks(teamNo);
+      var row = monthlyData[dateKey];
+      final mark = marks[dateKey];
+      if (mark != null) {
+        row = CalendarMarkMerge.applyMark(row ?? const {}, mark);
+      }
+      if (row == null) return;
+
+      final monthHours = WorkbenchMonthHours.calculate(
+        date: date,
+        cached: monthlyData,
+        marks: marks,
+      );
+      final cachedWrapUp =
+          PlatformCapabilities.supportsTodayWrapUp && _isWrapUpToday(date)
+          ? await _wrapUpService.loadCached(date)
+          : null;
+      if (!mounted ||
+          _dailyLoadSeq > 0 ||
+          _dayData != null ||
+          _attendanceData != null ||
+          !DateHelper.isSameDay(date, _selectedDate)) {
+        return;
+      }
+      final cachedHours = (row['hours'] as num?)?.toDouble();
+      final status = SmartDayTypeHelper.parseDataSourceStatus(
+        row[SmartDayTypeHelper.dataSourceStatusKey],
+      );
+      final confirmed =
+          row['isManual'] == true || status == DayDataSourceStatus.apiConfirmed;
+      if (!confirmed && cachedHours == null) return;
+
+      setState(() {
+        _dayData = Map<String, dynamic>.from(row!);
+        _attendanceData = {
+          'checkInTime': row['checkIn'],
+          'checkOutTime': row['checkOut'],
+          'hours': cachedHours ?? 0.0,
+          'checkInPhotoUrl': row['checkInPhotoUrl'],
+          'checkOutPhotoUrl': row['checkOutPhotoUrl'],
+          'hasCrossDayPunch': row['hasCrossDayPunch'] == true,
+          'crossDayPunchTime': row['crossDayPunchTime'],
+        };
+        _attendanceFailed = false;
+        if (monthHours != null) _monthHours = monthHours;
+        if (cachedWrapUp != null && _wrapUpData == null) {
+          _wrapUpData = cachedWrapUp;
+        }
+      });
+    } catch (_) {
+      // 预热失败不影响后续正式启动刷新。
+    }
   }
 
   @override
@@ -220,6 +297,17 @@ class DailyHoursScreenState extends State<DailyHoursScreen>
   }
 
   DateTime get selectedDate => _selectedDate;
+
+  /// 返回已确认的当前日期考勤快照，供月度页切页时零网络同步。
+  ({DateTime date, Map<String, dynamic> attendanceData})?
+  get confirmedDaySnapshot {
+    final attendance = _attendanceData;
+    if (_attendanceFailed || attendance == null) return null;
+    return (
+      date: _selectedDate,
+      attendanceData: Map<String, dynamic>.from(attendance),
+    );
+  }
 
   /// 加载每日数据
   Future<void> _loadDailyData({bool fromPullRefresh = false}) async {

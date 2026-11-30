@@ -448,6 +448,118 @@ class MonthlyAttendanceRepository {
     );
   }
 
+  /// 将每日页已确认的考勤直接合入月度缓存（0 次网络请求；无变更时不写盘）。
+  Future<MonthlyAttendanceUpdateResult> applyConfirmedDailyAttendance({
+    required String teamNo,
+    required DateTime selectedMonth,
+    required DateTime targetDate,
+    required Map<String, Map<String, dynamic>> currentData,
+    required Map<String, dynamic> attendanceData,
+  }) async {
+    if (selectedMonth.year != targetDate.year ||
+        selectedMonth.month != targetDate.month) {
+      return MonthlyAttendanceUpdateResult(
+        monthlyData: _copyMonth(currentData),
+        updatedCount: 0,
+        holidayPlan: await _loadHolidayPlan(selectedMonth),
+      );
+    }
+
+    final dateStr = DateHelper.formatDate(targetDate);
+    final monthData = _copyMonth(currentData);
+    final row = monthData[dateStr];
+    if (row == null || row['isManual'] == true) {
+      return MonthlyAttendanceUpdateResult(
+        monthlyData: monthData,
+        updatedCount: 0,
+        holidayPlan: await _loadHolidayPlan(selectedMonth),
+      );
+    }
+
+    final checkIn = attendanceData.containsKey('checkInTime')
+        ? attendanceData['checkInTime'] as String?
+        : row['checkIn'] as String?;
+    final checkOut = attendanceData.containsKey('checkOutTime')
+        ? attendanceData['checkOutTime'] as String?
+        : row['checkOut'] as String?;
+    final hours =
+        (attendanceData['hours'] as num?)?.toDouble() ??
+        (row['hours'] as num?)?.toDouble() ??
+        0.0;
+    final checkInPhotoUrl = attendanceData.containsKey('checkInPhotoUrl')
+        ? attendanceData['checkInPhotoUrl'] as String?
+        : row['checkInPhotoUrl'] as String?;
+    final checkOutPhotoUrl = attendanceData.containsKey('checkOutPhotoUrl')
+        ? attendanceData['checkOutPhotoUrl'] as String?
+        : row['checkOutPhotoUrl'] as String?;
+    final hasCrossDayPunch = attendanceData.containsKey('hasCrossDayPunch')
+        ? attendanceData['hasCrossDayPunch'] == true
+        : row['hasCrossDayPunch'] == true;
+    final crossDayPunchTime = attendanceData.containsKey('crossDayPunchTime')
+        ? attendanceData['crossDayPunchTime'] as String?
+        : row['crossDayPunchTime'] as String?;
+
+    final unchanged =
+        (row['hours'] as num?)?.toDouble() == hours &&
+        row['checkIn'] == checkIn &&
+        row['checkOut'] == checkOut &&
+        row['checkInPhotoUrl'] == checkInPhotoUrl &&
+        row['checkOutPhotoUrl'] == checkOutPhotoUrl &&
+        (row['hasCrossDayPunch'] == true) == hasCrossDayPunch &&
+        row['crossDayPunchTime'] == crossDayPunchTime &&
+        row[SmartDayTypeHelper.dataSourceStatusKey] ==
+            SmartDayTypeHelper.dataSourceStatusApiConfirmed;
+    if (unchanged) {
+      return MonthlyAttendanceUpdateResult(
+        monthlyData: monthData,
+        updatedCount: 0,
+        holidayPlan: await _loadHolidayPlan(selectedMonth),
+      );
+    }
+
+    row['hours'] = hours;
+    row['apiHours'] = hours;
+    row['checkIn'] = checkIn;
+    row['checkOut'] = checkOut;
+    row['checkInPhotoUrl'] = checkInPhotoUrl;
+    row['checkOutPhotoUrl'] = checkOutPhotoUrl;
+    row['hasCrossDayPunch'] = hasCrossDayPunch;
+    row['crossDayPunchTime'] = crossDayPunchTime;
+    row[SmartDayTypeHelper.dataSourceStatusKey] =
+        SmartDayTypeHelper.dataSourceStatusApiConfirmed;
+
+    final holidayPlan = await _loadHolidayPlan(selectedMonth);
+    final isRestDay =
+        holidayPlan[dateStr] == AppConstants.typeRestDay ||
+        (holidayPlan[dateStr] == null && targetDate.weekday > 5);
+    final attendance = AttendanceData(
+      checkIn: checkIn,
+      checkOut: checkOut,
+      hours: hours,
+      isRestDay: isRestDay,
+      checkInPhotoUrl: checkInPhotoUrl,
+      checkOutPhotoUrl: checkOutPhotoUrl,
+      hasCrossDayPunch: hasCrossDayPunch,
+      crossDayPunchTime: crossDayPunchTime,
+    );
+    final newType = _resolveTypeAfterApi(
+      currentType: row['type'] as String?,
+      attendance: attendance,
+      dateStr: dateStr,
+      isManual: false,
+    );
+    if (newType != null) {
+      row['type'] = newType;
+    }
+
+    await _persistMonth(teamNo, selectedMonth, monthData);
+    return MonthlyAttendanceUpdateResult(
+      monthlyData: monthData,
+      updatedCount: 1,
+      holidayPlan: holidayPlan,
+    );
+  }
+
   Future<MonthlyAttendanceUpdateResult> refreshFromMarks({
     required String teamNo,
     required DateTime selectedMonth,

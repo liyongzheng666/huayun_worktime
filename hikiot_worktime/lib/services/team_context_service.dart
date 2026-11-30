@@ -90,11 +90,18 @@ class TeamContextService {
       teamChanged = true;
     }
 
+    final onlineTeamNo = accountDetail['onLineTeamNo'] as String?;
+    final alreadyActiveOnServer =
+        !teamChanged &&
+        onlineTeamNo != null &&
+        onlineTeamNo.isNotEmpty &&
+        onlineTeamNo == selectedTeam['teamNo'];
+
     return _activateTeam(
       selectedTeam,
       teamChanged: teamChanged,
       userName: _readUserName(accountDetail),
-      skipIfCurrent: false,
+      skipIfCurrent: alreadyActiveOnServer,
       expectedAuthRevision: authRevision,
     );
   }
@@ -144,11 +151,23 @@ class TeamContextService {
     }
 
     final currentTeamNo = await _storage.loadTeamNo();
+    final personNo = selectedTeam['personNo'] as String?;
+    final teamName = selectedTeam['teamName'] as String? ?? '未知团队';
     if (skipIfCurrent && teamNo == currentTeamNo) {
+      await _storage.saveTeamContext(
+        teamNo: teamNo,
+        personNo: personNo,
+        teamName: teamName,
+        expectedAuthRevision: expectedAuthRevision,
+      );
+      await _storage.saveSelectedTeam(teamNo);
+      if (userName != null && userName.isNotEmpty) {
+        await _storage.saveUserName(userName);
+      }
       return TeamContext(
         teamNo: teamNo,
-        personNo: selectedTeam['personNo'] as String?,
-        teamName: selectedTeam['teamName'] as String? ?? '未知团队',
+        personNo: personNo,
+        teamName: teamName,
         userName: userName,
         teamChanged: false,
       );
@@ -158,9 +177,6 @@ class TeamContextService {
     if (!changed) {
       throw Exception('切换团队失败');
     }
-
-    final personNo = selectedTeam['personNo'] as String?;
-    final teamName = selectedTeam['teamName'] as String? ?? '未知团队';
 
     await _storage.saveTeamContext(
       teamNo: teamNo,

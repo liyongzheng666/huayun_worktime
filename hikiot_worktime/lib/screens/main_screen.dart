@@ -177,10 +177,18 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
 
     // 切换到每月页面时,从存储刷新数据（包括从每日页面修改的手动标记）
     if (index == 1 && !_startupRefreshing && _monthlyKey.currentState != null) {
-      final selectedDate = _dailyKey.currentState?.selectedDate;
       await _monthlyKey.currentState!.refreshFromStorage();
-      if (selectedDate != null) {
-        await _monthlyKey.currentState!.refreshDateData(selectedDate);
+      final snapshot = _dailyKey.currentState?.confirmedDaySnapshot;
+      if (snapshot != null) {
+        await _monthlyKey.currentState!.syncConfirmedDayFromDaily(
+          snapshot.date,
+          snapshot.attendanceData,
+        );
+      } else {
+        final selectedDate = _dailyKey.currentState?.selectedDate;
+        if (selectedDate != null) {
+          await _monthlyKey.currentState!.refreshDateData(selectedDate);
+        }
       }
     }
 
@@ -188,7 +196,9 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
     if (index == 2 && _workLogKey.currentState != null) {
       await _workLogKey.currentState!.refreshData();
     }
-    await _reportReminderKey.currentState?.refresh();
+    if (index != 3) {
+      await _reportReminderKey.currentState?.refresh();
+    }
   }
 
   /// 今日卡片直达原有导入、登录和提交确认流程，不绕过核对环节。
@@ -247,6 +257,7 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
                 child: WorkLogScreen(
                   key: _workLogKey,
                   isActive: _currentIndex == 2,
+                  dailyRepository: _dailyRepository,
                   monthlyBalanceService: widget.monthlyBalanceService,
                 ),
               ),

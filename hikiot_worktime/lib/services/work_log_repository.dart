@@ -1,4 +1,6 @@
+import '../utils/calendar_mark_merge.dart';
 import '../utils/date_helper.dart';
+import '../utils/smart_day_type_helper.dart';
 import '../utils/work_log_csv_parser.dart';
 import 'daily_attendance_repository.dart';
 import 'storage_service.dart';
@@ -34,6 +36,19 @@ class WorkLogDraft {
   final WorkLogHours hours;
 
   bool get hasEntry => entry != null;
+}
+
+/// 纯本地读取得到的某日快照，用于页面 0ms 首帧渲染与判断是否需要远程刷新。
+class WorkLogLocalSnapshot {
+  const WorkLogLocalSnapshot({
+    required this.draft,
+    required this.totalCount,
+    required this.isConfirmedHistory,
+  });
+
+  final WorkLogDraft draft;
+  final int totalCount;
+  final bool isConfirmedHistory;
 }
 
 /// 周条上单日的概览
@@ -97,12 +112,24 @@ class WorkLogImportResult {
 /// 并在需要时与考勤工时合并成一份填报素材。
 /// 不负责任何 UI 与网页填充逻辑。
 class WorkLogRepository {
-  WorkLogRepository({StorageService? storage, WorkHoursLoader? loadWorkHours})
-    : _storage = storage ?? StorageService(),
-      _loadWorkHours = loadWorkHours ?? _defaultLoadWorkHours;
+  WorkLogRepository({
+    StorageService? storage,
+    DailyAttendanceRepository? dailyRepository,
+    WorkHoursLoader? loadWorkHours,
+  }) : _storage = storage ?? StorageService(),
+       _hasCustomWorkHoursLoader = loadWorkHours != null,
+       _loadWorkHours =
+           loadWorkHours ??
+           ((date) => _loadWorkHoursFromRepo(
+             dailyRepository ?? DailyAttendanceRepository(storage: storage),
+             date,
+           ));
 
   final StorageService _storage;
+  final bool _hasCustomWorkHoursLoader;
   final WorkHoursLoader _loadWorkHours;
+
+  bool get hasCustomWorkHoursLoader => _hasCustomWorkHoursLoader;
 
   /// 从 CSV 文本导入，整体覆盖此前导入的内容。
   ///
@@ -137,6 +164,61 @@ class WorkLogRepository {
     return json == null ? null : WorkLogEntry.fromJson(json);
   }
 
+  /// 仅读取本地缓存（CSV 条目、总条数、月度已缓存工时与手工标记），0 次网络请求。
+  Future<WorkLogLocalSnapshot> loadLocalSnapshot(DateTime date) async {
+    final dateStr = DateHelper.formatDate(date);
+    final raw = await _storage.loadWorkLogEntries();
+    final entryJson = raw[dateStr];
+    final entry = entryJson == null ? null : WorkLogEntry.fromJson(entryJson);
+
+    WorkLogHours hours = const WorkLogHours();
+    var isConfirmedHistory = false;
+    final teamNo = await _storage.loadTeamNo();
+    if (teamNo != null) {
+      final monthKey = DateHelper.formatMonth(date);
+      final monthlyData = await _storage.loadMonthlyData(teamNo, monthKey);
+      var row = monthlyData?[dateStr];
+      final marks = await _storage.loadCalendarMarks(teamNo);
+      final mark = marks[dateStr];
+      if (mark != null) {
+        row = CalendarMarkMerge.applyMark(row ?? const {}, mark);
+      }
+      if (row != null) {
+        final cachedHours = (row['hours'] as num?)?.toDouble();
+        // 月度缓存里打卡时刻键名是 checkIn / checkOut，与日接口的 checkInTime / checkOutTime 区分。
+        final checkIn = row['checkIn'] as String?;
+        final checkOut = row['checkOut'] as String?;
+        final isManual = row['isManual'] == true;
+        final status = SmartDayTypeHelper.parseDataSourceStatus(
+          row[SmartDayTypeHelper.dataSourceStatusKey],
+        );
+        final confirmed =
+            isManual || status == DayDataSourceStatus.apiConfirmed;
+        if (confirmed || cachedHours != null) {
+          hours = WorkLogHours(
+            hours: cachedHours,
+            checkIn: checkIn,
+            checkOut: checkOut,
+          );
+        }
+        final today = DateHelper.getWorkDate();
+        final normalizedDate = DateTime(date.year, date.month, date.day);
+        final normalizedToday = DateTime(today.year, today.month, today.day);
+        isConfirmedHistory =
+            confirmed && normalizedDate.isBefore(normalizedToday);
+      }
+    }
+
+    return WorkLogLocalSnapshot(
+      draft: WorkLogDraft(date: dateStr, entry: entry, hours: hours),
+      totalCount: raw.length,
+      isConfirmedHistory: isConfirmedHistory,
+    );
+  }
+
+  /// 按需获取远程最新考勤工时。
+  Future<WorkLogHours> loadRemoteHours(DateTime date) => _loadWorkHours(date);
+
   /// 读取某天的完整填报素材（CSV 内容 + 实际工时）。
   Future<WorkLogDraft> loadDraft(DateTime date) async {
     final dateStr = DateHelper.formatDate(date);
@@ -167,14 +249,15 @@ class WorkLogRepository {
     final entries = await _storage.loadWorkLogEntries();
     final teamNo = await _storage.loadTeamNo();
 
-    // BOSS 已填报工时按月存放，与月历页共用同一份缓存
-    final bossCache = <String, Map<String, double>>{};
-    Future<Map<String, double>> bossData(DateTime date) async {
+    // BOSS 已填报工时按月存放；同月快照只反序列化一次，避免循环内 7 次重复解码。
+    final bossSnapshots = <String, BossMonthSnapshot>{};
+    Future<BossMonthSnapshot> bossSnapshot(DateTime date) async {
       final monthKey = DateHelper.formatMonth(date);
-      if (bossCache.containsKey(monthKey)) return bossCache[monthKey]!;
+      final cached = bossSnapshots[monthKey];
+      if (cached != null) return cached;
 
-      final loaded = await _storage.loadBossHours(monthKey);
-      bossCache[monthKey] = loaded;
+      final loaded = await _storage.loadBossMonthSnapshot(monthKey, now: now);
+      bossSnapshots[monthKey] = loaded;
       return loaded;
     }
 
@@ -195,7 +278,10 @@ class WorkLogRepository {
       final date = monday.add(Duration(days: i));
       final dateStr = DateHelper.formatDate(date);
       final data = await monthData(date);
-      final boss = await bossData(date);
+      final boss = await bossSnapshot(date);
+      final synced = boss.isValid
+          ? boss.confirmedDates.contains(dateStr)
+          : await _storage.hasFreshBossHoursForDate(dateStr, now: now);
 
       result.add(
         WorkLogDaySummary(
@@ -203,11 +289,8 @@ class WorkLogRepository {
           dateStr: dateStr,
           hasEntry: entries.containsKey(dateStr),
           hours: (data?[dateStr]?['hours'] as num?)?.toDouble(),
-          bossHours: boss[dateStr],
-          bossSynced: await _storage.hasFreshBossHoursForDate(
-            dateStr,
-            now: now,
-          ),
+          bossHours: boss.hours[dateStr],
+          bossSynced: synced,
         ),
       );
     }
@@ -233,10 +316,13 @@ class WorkLogRepository {
 
   Future<void> clear() => _storage.clearWorkLogEntries();
 
-  /// 默认工时来源：复用现有的每日考勤仓储，保证与「每日工时」页口径一致。
-  static Future<WorkLogHours> _defaultLoadWorkHours(DateTime date) async {
+  /// 默认工时来源：复用注入的每日考勤仓储，共享连接池与在途请求合并。
+  static Future<WorkLogHours> _loadWorkHoursFromRepo(
+    DailyAttendanceRepository dailyRepository,
+    DateTime date,
+  ) async {
     try {
-      final result = await DailyAttendanceRepository().load(date);
+      final result = await dailyRepository.load(date);
       if (result.status != DailyAttendanceLoadStatus.loaded) {
         return const WorkLogHours();
       }

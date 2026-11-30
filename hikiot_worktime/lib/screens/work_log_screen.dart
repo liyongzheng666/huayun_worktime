@@ -13,6 +13,7 @@ import '../models/today_wrap_up.dart';
 import '../services/boss_hours_auto_refresh_service.dart';
 import '../services/boss_login_coordinator.dart';
 import '../services/boss_session_runner.dart';
+import '../services/daily_attendance_repository.dart';
 import '../services/monthly_report_balance_service.dart';
 import '../services/storage_service.dart';
 import '../services/weekly_report_plan_service.dart';
@@ -49,11 +50,13 @@ class WorkLogScreen extends StatefulWidget {
   const WorkLogScreen({
     super.key,
     this.repository,
+    this.dailyRepository,
     this.bossAutoRefresh,
     this.monthlyBalanceService,
     this.isActive = true,
   });
   final WorkLogRepository? repository;
+  final DailyAttendanceRepository? dailyRepository;
   final BossHoursAutoRefreshService? bossAutoRefresh;
   final MonthlyReportBalanceService? monthlyBalanceService;
   final bool isActive;
@@ -98,7 +101,9 @@ class WorkLogScreenState extends State<WorkLogScreen> {
   @override
   void initState() {
     super.initState();
-    _repository = widget.repository ?? WorkLogRepository();
+    _repository =
+        widget.repository ??
+        WorkLogRepository(dailyRepository: widget.dailyRepository);
     _bossAutoRefresh =
         widget.bossAutoRefresh ?? BossHoursAutoRefreshService.shared;
     StorageService.bossHoursChanges.addListener(_onBossHoursChanged);
@@ -234,17 +239,22 @@ class WorkLogScreenState extends State<WorkLogScreen> {
     }
   }
 
-  Future<void> _reload({bool forceBoss = false, bool queryBoss = true}) async {
+  Future<void> _reload({
+    bool forceBoss = false,
+    bool queryBoss = true,
+    bool forceAttendance = false,
+  }) async {
     final seq = ++_loadSeq;
+    final showInitialSpinner = !_hasStartedLoading && _draft == null;
     setState(() {
       _hasStartedLoading = true;
-      _loading = true;
+      if (showInitialSpinner) _loading = true;
     });
 
     // 固定本次要加载的日期：等待期间用户可能又翻了一页
     final date = _selectedDate;
-    if (_draft?.date != DateHelper.formatDate(date)) {
-      _draft = null;
+    final switchedDate = _draft?.date != DateHelper.formatDate(date);
+    if (switchedDate) {
       _reportedHours = null;
       _reportedConfirmed = false;
       _reportedRecordKnown = false;
@@ -252,9 +262,10 @@ class WorkLogScreenState extends State<WorkLogScreen> {
       _submittedObjectId = null;
       _submittedRecord = null;
     }
-    final draft = await _repository.loadDraft(date);
+
+    // 第一阶段：只读本地缓存（CSV + 月度已缓存工时），0 网络延迟立即渲染界面。
+    final local = await _repository.loadLocalSnapshot(date);
     final (sourceName, importedAt) = await _repository.loadMeta();
-    final all = await _repository.loadAll();
     final constants = await StorageService().loadBossConstants();
     final submittedObjectId = await StorageService().loadWorkLogObjectId(
       DateHelper.formatDate(date),
@@ -266,10 +277,10 @@ class WorkLogScreenState extends State<WorkLogScreen> {
     // CSV 可能刚被导入、日志可能刚提交，周条上的状态点要跟着更新
     _weekStripKey.currentState?.refresh();
     setState(() {
-      _draft = draft;
+      _draft = local.draft;
       _sourceName = sourceName;
       _importedAt = importedAt;
-      _totalCount = all.length;
+      _totalCount = local.totalCount;
       _bossConfigured = constants['projectId']?.isNotEmpty == true;
       if (_submittedObjectId != submittedObjectId) _submittedRecord = null;
       _submittedObjectId = submittedObjectId;
@@ -279,6 +290,27 @@ class WorkLogScreenState extends State<WorkLogScreen> {
     if (queryBoss) {
       unawaited(refreshBossHoursSilently(date: date, force: forceBoss));
     }
+
+    // 第二阶段：历史已确认日期跳过冗余日请求；当天/缓存缺失/显式下拉才静默刷新工时。
+    final shouldFetchRemoteHours =
+        forceAttendance ||
+        _repository.hasCustomWorkHoursLoader ||
+        !local.isConfirmedHistory;
+    if (!shouldFetchRemoteHours) return;
+
+    final freshHours = await _repository.loadRemoteHours(date);
+    if (!mounted ||
+        seq != _loadSeq ||
+        !DateHelper.isSameDay(date, _selectedDate)) {
+      return;
+    }
+    setState(() {
+      _draft = WorkLogDraft(
+        date: local.draft.date,
+        entry: local.draft.entry,
+        hours: freshHours,
+      );
+    });
   }
 
   /// 周条选中某一天。
@@ -1205,7 +1237,7 @@ class WorkLogScreenState extends State<WorkLogScreen> {
           : _loading
           ? const Center(child: CircularProgressIndicator())
           : RefreshIndicator(
-              onRefresh: _reload,
+              onRefresh: () => _reload(forceAttendance: true),
               child: ListView(
                 padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
                 children: [

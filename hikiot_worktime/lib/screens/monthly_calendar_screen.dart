@@ -144,6 +144,14 @@ class MonthlyCalendarScreenState extends State<MonthlyCalendarScreen> {
   bool get isUserContextReady => _isUserContextReady;
 
   @override
+  void didUpdateWidget(covariant MonthlyCalendarScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!oldWidget.isActive && widget.isActive && _isUserContextReady) {
+      unawaited(refreshBossHoursSilently(month: _selectedMonth));
+    }
+  }
+
+  @override
   void dispose() {
     StorageService.bossHoursChanges.removeListener(_onBossHoursChanged);
     _bossHoursState.dispose();
@@ -321,6 +329,31 @@ class MonthlyCalendarScreenState extends State<MonthlyCalendarScreen> {
     }
   }
 
+  /// 将每日页已确认的考勤直接合入月度缓存（0 次网络请求）。
+  Future<void> syncConfirmedDayFromDaily(
+    DateTime targetDate,
+    Map<String, dynamic> attendanceData,
+  ) async {
+    if (_teamNo == null) return;
+    try {
+      final result = await _monthlyRepository.applyConfirmedDailyAttendance(
+        teamNo: _teamNo!,
+        selectedMonth: _selectedMonth,
+        targetDate: targetDate,
+        currentData: _monthlyData,
+        attendanceData: attendanceData,
+      );
+      if (mounted && result.updatedCount > 0) {
+        setState(() {
+          _monthlyData = result.monthlyData;
+          _holidayPlan = result.holidayPlan;
+        });
+      }
+    } catch (e) {
+      debugPrint('月度同步每日确认快照失败: $e');
+    }
+  }
+
   /// 刷新指定日期数据（用于每日页切换到月度页时同步当前日期）
   Future<void> refreshDateData(DateTime targetDate) async {
     if (_personNo == null || _teamNo == null) return;
@@ -402,10 +435,12 @@ class MonthlyCalendarScreenState extends State<MonthlyCalendarScreen> {
       _error = null;
     });
 
-    // 先用本地缓存秒开；过期刷新在下面静默启动，读不到不影响主流程。
+    // 先用本地缓存秒开；仅页面可见时静默刷新 BOSS 整月，避免启动期后台抢跑 WebView。
     await _readBossHoursCache();
     if (!mounted) return null;
-    unawaited(refreshBossHoursSilently(month: _selectedMonth));
+    if (widget.isActive) {
+      unawaited(refreshBossHoursSilently(month: _selectedMonth));
+    }
 
     try {
       final result = await _monthlyRepository.loadMonth(
