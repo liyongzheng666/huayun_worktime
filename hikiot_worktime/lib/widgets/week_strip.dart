@@ -116,35 +116,38 @@ class WeekStripState extends State<WeekStrip> {
 
   @override
   Widget build(BuildContext context) {
-    return Card(
-      elevation: 2,
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(vertical: 10),
-        child: Column(
-          children: [
-            _buildHeader(),
-            const SizedBox(height: 8),
-            SizedBox(
-              height: 80,
-              child: PageView.builder(
-                controller: _controller,
-                onPageChanged: _onPageChanged,
-                itemBuilder: (context, page) {
-                  final monday = _mondayForPage(page);
-                  final days = _cache[DateHelper.formatDate(monday)];
-                  return _buildWeek(monday, days);
-                },
-              ),
+    final colors = Theme.of(context).colorScheme;
+    return Container(
+      decoration: BoxDecoration(
+        color: colors.surfaceContainerLow,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: colors.outlineVariant),
+      ),
+      padding: const EdgeInsets.symmetric(vertical: 12),
+      child: Column(
+        children: [
+          _buildHeader(),
+          const SizedBox(height: 8),
+          SizedBox(
+            height: 78,
+            child: PageView.builder(
+              controller: _controller,
+              onPageChanged: _onPageChanged,
+              itemBuilder: (context, page) {
+                final monday = _mondayForPage(page);
+                final days = _cache[DateHelper.formatDate(monday)];
+                return _buildWeek(monday, days);
+              },
             ),
-            _buildLegend(),
-          ],
-        ),
+          ),
+          _buildLegend(),
+        ],
       ),
     );
   }
 
   Widget _buildHeader() {
+    final colors = Theme.of(context).colorScheme;
     final monday = _mondayOf(widget.selectedDate);
     final sunday = monday.add(const Duration(days: 6));
     final isThisWeek = _isSameDay(monday, _mondayOf(DateHelper.getWorkDate()));
@@ -153,19 +156,13 @@ class WeekStripState extends State<WeekStrip> {
       padding: const EdgeInsets.symmetric(horizontal: 14),
       child: Row(
         children: [
-          Icon(
-            Icons.calendar_today,
-            size: 18,
-            color: LegacyThemeColors.primary(context, Colors.blue[700]!),
-          ),
-          const SizedBox(width: 8),
           Expanded(
             child: Text(
               '${monday.month}月${monday.day}日 - ${sunday.month}月${sunday.day}日',
               style: TextStyle(
-                fontSize: 14,
-                fontWeight: FontWeight.bold,
-                color: LegacyThemeColors.text(context, Colors.grey[800]!),
+                fontSize: 13,
+                fontWeight: FontWeight.w600,
+                color: colors.onSurface,
               ),
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
@@ -179,8 +176,10 @@ class WeekStripState extends State<WeekStrip> {
                 widget.onDateSelected(DateHelper.getWorkDate());
               },
               style: TextButton.styleFrom(
+                foregroundColor: colors.primary,
                 padding: const EdgeInsets.symmetric(horizontal: 8),
-                minimumSize: const Size(0, 32),
+                minimumSize: const Size(0, 28),
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
               ),
               child: const Text('本周', style: TextStyle(fontSize: 12)),
             ),
@@ -192,27 +191,31 @@ class WeekStripState extends State<WeekStrip> {
   Widget _buildWeek(DateTime monday, List<WorkLogDaySummary>? days) {
     const weekdayNames = ['一', '二', '三', '四', '五', '六', '日'];
 
-    return Row(
-      children: List.generate(7, (i) {
-        final date = monday.add(Duration(days: i));
-        final summary = days == null || i >= days.length ? null : days[i];
-        return Expanded(child: _buildDay(date, weekdayNames[i], summary));
-      }),
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 6),
+      child: Row(
+        children: List.generate(7, (i) {
+          final date = monday.add(Duration(days: i));
+          final summary = days == null || i >= days.length ? null : days[i];
+          return Expanded(child: _buildDay(date, weekdayNames[i], summary));
+        }),
+      ),
     );
   }
 
   Widget _buildDay(DateTime date, String weekday, WorkLogDaySummary? summary) {
+    final colors = Theme.of(context).colorScheme;
     final isSelected = _isSameDay(date, widget.selectedDate);
     final isToday = _isSameDay(date, DateHelper.getWorkDate());
     final isWeekend = date.weekday >= 6;
 
     final Color textColor;
     if (isSelected) {
-      textColor = LegacyThemeColors.onPrimary(context, Colors.white);
+      textColor = colors.onPrimary;
     } else if (isWeekend) {
-      textColor = LegacyThemeColors.muted(context, Colors.grey[500]!);
+      textColor = colors.onSurfaceVariant;
     } else {
-      textColor = LegacyThemeColors.text(context, Colors.grey[850]!);
+      textColor = colors.onSurface;
     }
 
     return InkWell(
@@ -222,20 +225,18 @@ class WeekStripState extends State<WeekStrip> {
         HapticUtils.selectionClick();
         widget.onDateSelected(date);
       },
-      borderRadius: BorderRadius.circular(10),
+      borderRadius: BorderRadius.circular(12),
       child: Container(
         margin: const EdgeInsets.symmetric(horizontal: 2),
         padding: const EdgeInsets.symmetric(vertical: 6),
         decoration: BoxDecoration(
-          color: isSelected
-              ? LegacyThemeColors.primary(context, Colors.blue[700]!)
-              : Colors.transparent,
-          borderRadius: BorderRadius.circular(10),
+          color: isSelected ? colors.primary : Colors.transparent,
+          borderRadius: BorderRadius.circular(12),
           // 今天但未选中时用描边标出，不跟选中态抢视觉
           border: !isSelected && isToday
               ? Border.all(
-                  color: LegacyThemeColors.primary(context, Colors.blue[700]!),
-                  width: 1.5,
+                  color: colors.primary.withValues(alpha: 0.6),
+                  width: 1.2,
                 )
               : null,
         ),
@@ -251,17 +252,17 @@ class WeekStripState extends State<WeekStrip> {
                 style: TextStyle(
                   fontSize: 11,
                   color: isSelected
-                      ? LegacyThemeColors.onPrimary(context, Colors.white70)
-                      : LegacyThemeColors.muted(context, Colors.grey[500]!),
+                      ? colors.onPrimary.withValues(alpha: 0.8)
+                      : colors.onSurfaceVariant,
                 ),
               ),
               const SizedBox(height: 2),
               Text(
                 '${date.day}',
                 style: TextStyle(
-                  fontSize: 16,
+                  fontSize: 15,
                   height: 1.1,
-                  fontWeight: FontWeight.bold,
+                  fontWeight: FontWeight.w600,
                   color: textColor,
                 ),
               ),
@@ -278,9 +279,10 @@ class WeekStripState extends State<WeekStrip> {
                     style: TextStyle(
                       fontSize: 10,
                       height: 1.0,
+                      fontFeatures: const [FontFeature.tabularFigures()],
                       color: isSelected
-                          ? LegacyThemeColors.onPrimary(context, Colors.white)
-                          : textColor.withValues(alpha: 0.7),
+                          ? colors.onPrimary
+                          : textColor.withValues(alpha: 0.72),
                     ),
                   ),
                 ),

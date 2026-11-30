@@ -21,12 +21,12 @@ import '../utils/date_helper.dart';
 import '../widgets/attendance_photos_section.dart';
 import '../utils/target_progress_helper.dart';
 
-import '../widgets/home_button.dart';
 import '../services/boss_session_runner.dart';
 import '../services/boss_login_coordinator.dart';
 import '../services/boss_hours_auto_refresh_service.dart';
 import 'work_report_webview_screen.dart';
 import '../widgets/haptic_refresh_indicator.dart';
+import '../widgets/quick_action_capsule.dart';
 import '../widgets/team_selection_dialog.dart';
 
 /// 月度统计页面 - 日历视图
@@ -924,13 +924,15 @@ class MonthlyCalendarScreenState extends State<MonthlyCalendarScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
     return Scaffold(
       appBar: AppBar(
         title: const Text('月度统计'),
-        backgroundColor: LegacyThemeColors.surface(
-          context,
-          Theme.of(context).colorScheme.inversePrimary,
-        ),
+        backgroundColor: colors.surface,
+        foregroundColor: colors.onSurface,
+        surfaceTintColor: Colors.transparent,
+        elevation: 0,
+        scrolledUnderElevation: 0,
       ),
       body: _isLoading
           ? Center(
@@ -951,18 +953,18 @@ class MonthlyCalendarScreenState extends State<MonthlyCalendarScreen> {
               onRefresh: () => _updateAttendance(forceAll: false),
               child: SingleChildScrollView(
                 physics: const AlwaysScrollableScrollPhysics(),
-                padding: const EdgeInsets.all(16),
+                padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     _buildUserCard(),
-                    const SizedBox(height: 16),
+                    const SizedBox(height: 12),
                     _buildMonthSelector(),
-                    const SizedBox(height: 16),
+                    const SizedBox(height: 12),
                     _buildActionButtons(),
-                    const SizedBox(height: 16),
+                    const SizedBox(height: 12),
                     _buildCalendarView(),
-                    const SizedBox(height: 16),
+                    const SizedBox(height: 12),
                     _buildMonthlyStats(),
                   ],
                 ),
@@ -973,34 +975,44 @@ class MonthlyCalendarScreenState extends State<MonthlyCalendarScreen> {
 
   /// 用户信息卡片
   Widget _buildUserCard() {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final dark = theme.brightness == Brightness.dark;
     return Card(
-      elevation: 4,
       child: Padding(
-        padding: const EdgeInsets.all(16),
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
         child: Row(
           children: [
-            const CircleAvatar(radius: 30, child: Icon(Icons.person, size: 36)),
-            const SizedBox(width: 16),
+            CircleAvatar(
+              radius: 20,
+              backgroundColor: colors.primary.withValues(
+                alpha: dark ? 0.2 : 0.12,
+              ),
+              child: Icon(
+                Icons.person_outline,
+                size: 22,
+                color: colors.primary,
+              ),
+            ),
+            const SizedBox(width: 12),
             Expanded(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(
                     _userName ?? '未知',
-                    style: const TextStyle(
-                      fontSize: 20,
-                      fontWeight: FontWeight.bold,
+                    style: TextStyle(
+                      fontSize: 16,
+                      fontWeight: FontWeight.w600,
+                      color: colors.onSurface,
                     ),
                   ),
-                  const SizedBox(height: 4),
+                  const SizedBox(height: 2),
                   Text(
                     _teamName ?? '未知',
                     style: TextStyle(
-                      fontSize: 14,
-                      color: LegacyThemeColors.muted(
-                        context,
-                        AppColors.textSecondary,
-                      ),
+                      fontSize: 12,
+                      color: colors.onSurfaceVariant,
                     ),
                   ),
                 ],
@@ -1012,32 +1024,33 @@ class MonthlyCalendarScreenState extends State<MonthlyCalendarScreen> {
     );
   }
 
-  /// 操作按钮区域 - 使用 iPhone 8 Home 键风格的触感
+  /// 操作按钮区域：复用方案 B 快捷双胶囊，清晰分主次。
   Widget _buildActionButtons() {
-    return Column(
+    return Row(
       children: [
-        // 第一行: 全量更新 + 快速更新（主要操作按钮）
-        Row(
-          children: [
-            Expanded(
-              child: HomeButtonIcon(
-                onPressed: () => _updateAttendance(forceAll: true),
-                icon: Icons.update,
-                label: '全量更新工时',
-                isOutlined: true,
-                foregroundColor: AppColors.warningDark,
-              ),
-            ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: HomeButtonIcon(
-                onPressed: () => _updateAttendance(forceAll: false),
-                icon: Icons.refresh,
-                label: '快速更新工时',
-                backgroundColor: AppColors.success,
-              ),
-            ),
-          ],
+        Expanded(
+          child: QuickActionCapsule(
+            icon: Icons.update,
+            title: '全量更新工时',
+            subtitle: '重刷整月与 BOSS',
+            onTap: () {
+              unawaited(HapticUtils.lightImpact());
+              _updateAttendance(forceAll: true);
+            },
+          ),
+        ),
+        const SizedBox(width: 10),
+        Expanded(
+          child: QuickActionCapsule(
+            icon: Icons.refresh_rounded,
+            title: '快速更新工时',
+            subtitle: '增量同步近期',
+            emphasized: true,
+            onTap: () {
+              unawaited(HapticUtils.lightImpact());
+              _updateAttendance(forceAll: false);
+            },
+          ),
         ),
       ],
     );
@@ -1045,27 +1058,32 @@ class MonthlyCalendarScreenState extends State<MonthlyCalendarScreen> {
 
   /// 月份选择器
   Widget _buildMonthSelector() {
+    final colors = Theme.of(context).colorScheme;
     final monthStr = DateFormat('yyyy年MM月').format(_selectedMonth);
     final now = DateTime.now();
     final isCurrentMonth =
         _selectedMonth.year == now.year && _selectedMonth.month == now.month;
 
     return Card(
-      elevation: 2,
       child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
         child: Row(
           children: [
-            const Icon(Icons.calendar_month, size: 28),
-            const SizedBox(width: 12),
+            Icon(
+              Icons.calendar_month_outlined,
+              size: 20,
+              color: colors.primary,
+            ),
+            const SizedBox(width: 10),
             Expanded(
               child: GestureDetector(
                 onTap: _selectMonth,
                 child: Text(
                   monthStr,
-                  style: const TextStyle(
-                    fontSize: 18,
-                    fontWeight: FontWeight.bold,
+                  style: TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.w600,
+                    color: colors.onSurface,
                   ),
                 ),
               ),
@@ -1079,8 +1097,8 @@ class MonthlyCalendarScreenState extends State<MonthlyCalendarScreen> {
                   });
                   await _loadMonthlyData();
                 },
-                icon: const Icon(Icons.today, size: 18),
-                label: const Text('本月'),
+                icon: const Icon(Icons.today, size: 16),
+                label: const Text('本月', style: TextStyle(fontSize: 12.5)),
                 style: TextButton.styleFrom(
                   padding: const EdgeInsets.symmetric(horizontal: 8),
                 ),
@@ -1109,18 +1127,21 @@ class MonthlyCalendarScreenState extends State<MonthlyCalendarScreen> {
     final todayStr = DateHelper.formatDate(today);
 
     return Card(
-      elevation: 4,
       child: Padding(
-        padding: const EdgeInsets.all(12),
+        padding: const EdgeInsets.all(14),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Row(
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
-                const Text(
-                  '📅 日历视图',
-                  style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+                Text(
+                  '日历视图',
+                  style: TextStyle(
+                    fontSize: 15,
+                    fontWeight: FontWeight.w600,
+                    color: Theme.of(context).colorScheme.onSurface,
+                  ),
                 ),
               ],
             ),
@@ -2422,15 +2443,18 @@ class MonthlyCalendarScreenState extends State<MonthlyCalendarScreen> {
         : 0.0;
 
     return Card(
-      elevation: 4,
       child: Padding(
         padding: const EdgeInsets.all(16),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            const Text(
-              '📊 月度统计',
-              style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+            Text(
+              '月度统计',
+              style: TextStyle(
+                fontSize: 15,
+                fontWeight: FontWeight.w600,
+                color: Theme.of(context).colorScheme.onSurface,
+              ),
             ),
             const Divider(height: 24),
 
@@ -2586,7 +2610,6 @@ class MonthlyCalendarScreenState extends State<MonthlyCalendarScreen> {
 
             // 包含今天和排除今天的百分比
             Row(
-              mainAxisAlignment: MainAxisAlignment.spaceAround,
               children: [
                 _buildPercentageCard(
                   isCurrentMonth ? '本月完成率' : '当月完成率',
@@ -2595,7 +2618,8 @@ class MonthlyCalendarScreenState extends State<MonthlyCalendarScreen> {
                   totalWorkDays,
                   totalHoursWithToday,
                 ),
-                if (isCurrentMonth && totalWorkDaysExcludingToday > 0)
+                if (isCurrentMonth && totalWorkDaysExcludingToday > 0) ...[
+                  const SizedBox(width: 10),
                   _buildPercentageCard(
                     '截至昨日',
                     percentageExcludingToday,
@@ -2603,6 +2627,7 @@ class MonthlyCalendarScreenState extends State<MonthlyCalendarScreen> {
                     totalWorkDaysExcludingToday,
                     totalHoursExcludingToday,
                   ),
+                ],
               ],
             ),
 
@@ -2643,22 +2668,29 @@ class MonthlyCalendarScreenState extends State<MonthlyCalendarScreen> {
     int days,
     double hours,
   ) {
+    final colors = Theme.of(context).colorScheme;
     final targetHours = days * 8; // 100%目标工时
+    final achieved = percentage >= _baseTarget;
 
     return Expanded(
-      child: Card(
-        color: percentage >= _baseTarget
-            ? LegacyThemeColors.panel(context, Colors.green[50]!)
-            : LegacyThemeColors.panel(context, Colors.orange[50]!),
+      child: Container(
+        decoration: BoxDecoration(
+          color: achieved
+              ? LegacyThemeColors.panel(context, Colors.green[50]!)
+              : LegacyThemeColors.panel(context, Colors.orange[50]!),
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(color: colors.outlineVariant),
+        ),
         child: Padding(
           padding: const EdgeInsets.all(12),
           child: Column(
             children: [
               Text(
                 title,
-                style: const TextStyle(
+                style: TextStyle(
                   fontSize: 12,
-                  fontWeight: FontWeight.bold,
+                  fontWeight: FontWeight.w600,
+                  color: colors.onSurface,
                 ),
               ),
               const SizedBox(height: 8),
@@ -2667,9 +2699,7 @@ class MonthlyCalendarScreenState extends State<MonthlyCalendarScreen> {
                 style: TextStyle(
                   fontSize: 24,
                   fontWeight: FontWeight.bold,
-                  color: percentage >= _baseTarget
-                      ? Colors.green
-                      : Colors.orange,
+                  color: achieved ? Colors.green : Colors.orange,
                 ),
               ),
               if (subtitle.isNotEmpty) ...[
@@ -2678,14 +2708,17 @@ class MonthlyCalendarScreenState extends State<MonthlyCalendarScreen> {
                   subtitle,
                   style: TextStyle(
                     fontSize: 10,
-                    color: LegacyThemeColors.muted(context, Colors.grey[600]!),
+                    color: colors.onSurfaceVariant,
                   ),
                 ),
               ],
               const SizedBox(height: 8),
               Text(
                 '${WorkTimeCalculator.formatHours(hours)}h / ${WorkTimeCalculator.formatHours(targetHours)}h',
-                style: const TextStyle(fontSize: 11),
+                style: TextStyle(
+                  fontSize: 11,
+                  color: colors.onSurfaceVariant,
+                ),
               ),
             ],
           ),
@@ -2971,10 +3004,10 @@ class MonthlyCalendarScreenState extends State<MonthlyCalendarScreen> {
     Widget? getSpecialBadge() {
       if (isHighestAchieved) {
         return Container(
-          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
           decoration: BoxDecoration(
             color: Colors.green,
-            borderRadius: BorderRadius.circular(4),
+            borderRadius: BorderRadius.circular(99),
           ),
           child: const Text(
             '最高达成',
@@ -2988,10 +3021,10 @@ class MonthlyCalendarScreenState extends State<MonthlyCalendarScreen> {
       }
       if (isNextToAchieve) {
         return Container(
-          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
           decoration: BoxDecoration(
             color: Colors.blue[700],
-            borderRadius: BorderRadius.circular(4),
+            borderRadius: BorderRadius.circular(99),
           ),
           child: const Text(
             '即将达成',
@@ -3007,6 +3040,7 @@ class MonthlyCalendarScreenState extends State<MonthlyCalendarScreen> {
     }
 
     final isPinned = _pinnedTarget == target;
+    final colors = Theme.of(context).colorScheme;
 
     // 边框颜色优先级：置顶 > 最高达成 > 即将达成
     Color? actualBorderColor() {
@@ -3023,12 +3057,13 @@ class MonthlyCalendarScreenState extends State<MonthlyCalendarScreen> {
         color: isBaseTarget && !isCompleted
             ? LegacyThemeColors.panel(context, Colors.orange[50]!)
             : LegacyThemeColors.surface(context, Colors.white),
-        shape: actualBorderColor() != null
-            ? RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(4),
-                side: BorderSide(color: actualBorderColor()!, width: 2),
-              )
-            : null,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(12),
+          side: BorderSide(
+            color: actualBorderColor() ?? colors.outlineVariant,
+            width: actualBorderColor() != null ? 1.5 : 1,
+          ),
+        ),
         margin: const EdgeInsets.only(bottom: 8),
         child: Padding(
           padding: const EdgeInsets.all(12),
@@ -3074,7 +3109,7 @@ class MonthlyCalendarScreenState extends State<MonthlyCalendarScreen> {
                       ),
                       decoration: BoxDecoration(
                         color: Colors.amber,
-                        borderRadius: BorderRadius.circular(4),
+                        borderRadius: BorderRadius.circular(99),
                       ),
                       child: Row(
                         mainAxisSize: MainAxisSize.min,

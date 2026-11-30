@@ -218,21 +218,29 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
     return Scaffold(
-      appBar: AppBar(title: const Text('设置')),
+      appBar: AppBar(
+        title: const Text('设置'),
+        backgroundColor: colors.surface,
+        foregroundColor: colors.onSurface,
+        surfaceTintColor: Colors.transparent,
+        elevation: 0,
+        scrolledUnderElevation: 0,
+      ),
       body: _isLoading
           ? const Center(child: CircularProgressIndicator())
           : HapticRefreshIndicator(
               onRefresh: _loadSettings,
               child: ListView(
-                padding: const EdgeInsets.all(16),
+                padding: const EdgeInsets.fromLTRB(16, 8, 16, 20),
                 children: [
                   if (PlatformCapabilities.supportsTodayWrapUp) ...[
                     Card(
                       child: ListTile(
                         leading: Icon(
                           Icons.palette_outlined,
-                          color: Theme.of(context).colorScheme.primary,
+                          color: colors.primary,
                         ),
                         title: const Text('外观与主题'),
                         subtitle: Text(AppThemeController.shared.current.name),
@@ -247,53 +255,52 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         },
                       ),
                     ),
-                    const SizedBox(height: 24),
+                    const SizedBox(height: 20),
                   ],
                   _buildSectionHeader('工时计算', Icons.access_time),
-                  const SizedBox(height: 12),
+                  const SizedBox(height: 10),
                   _buildLunchTimeSettings(),
                   const SizedBox(height: 12),
                   _buildCrossDaySettings(),
-                  const SizedBox(height: 24),
+                  const SizedBox(height: 20),
                   _buildSectionHeaderWithHelp(
                     '打卡提醒（实验性功能）',
                     Icons.notifications_active,
                     _showReminderHelp,
                   ),
-                  const SizedBox(height: 12),
+                  const SizedBox(height: 10),
                   _buildPunchReminderSettings(),
-                  const SizedBox(height: 24),
+                  const SizedBox(height: 20),
                   _buildSectionHeader('目标显示', Icons.flag),
-                  const SizedBox(height: 12),
+                  const SizedBox(height: 10),
                   _buildBaseTargetSettings(),
-                  const SizedBox(height: 12),
-                  const SizedBox(height: 24),
+                  const SizedBox(height: 20),
                   _buildSectionHeader('震动反馈', Icons.vibration),
-                  const SizedBox(height: 12),
+                  const SizedBox(height: 10),
                   _buildHapticSettings(),
-                  const SizedBox(height: 24),
+                  const SizedBox(height: 20),
                   _buildSectionHeader('账号管理', Icons.account_circle),
-                  const SizedBox(height: 12),
+                  const SizedBox(height: 10),
                   _buildAccountSettings(),
-                  const SizedBox(height: 24),
+                  const SizedBox(height: 20),
                   if (_appUpdateService.isSupported) ...[
                     _buildSectionHeader('应用更新', Icons.system_update),
-                    const SizedBox(height: 12),
+                    const SizedBox(height: 10),
                     _buildAppUpdateSettings(),
-                    const SizedBox(height: 24),
+                    const SizedBox(height: 20),
                   ],
                   _buildSectionHeader('帮助与反馈(其实没有反馈功能)', Icons.help_outline),
-                  const SizedBox(height: 12),
+                  const SizedBox(height: 10),
                   _buildHelpSettings(),
-                  const SizedBox(height: 24),
+                  const SizedBox(height: 20),
                   if (!kReleaseMode) ...[
                     _buildDebugToolsHeader(),
                     if (_debugToolsEnabled) ...[
-                      const SizedBox(height: 12),
+                      const SizedBox(height: 10),
                       _buildDeveloperSettings(),
                     ],
                   ],
-                  const SizedBox(height: 24),
+                  const SizedBox(height: 16),
                 ],
               ),
             ),
@@ -302,20 +309,17 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   /// 构建分组标题
   Widget _buildSectionHeader(String title, IconData icon) {
+    final colors = Theme.of(context).colorScheme;
     return Row(
       children: [
-        Icon(
-          icon,
-          size: 20,
-          color: LegacyThemeColors.primary(context, Colors.blue[700]!),
-        ),
-        const SizedBox(width: 8),
+        Icon(icon, size: 17, color: colors.primary),
+        const SizedBox(width: 7),
         Text(
           title,
           style: TextStyle(
-            fontSize: 16,
-            fontWeight: FontWeight.bold,
-            color: LegacyThemeColors.text(context, Colors.grey[800]!),
+            fontSize: 13,
+            fontWeight: FontWeight.w600,
+            color: colors.onSurfaceVariant,
           ),
         ),
       ],
@@ -328,20 +332,17 @@ class _SettingsScreenState extends State<SettingsScreen> {
     IconData icon,
     VoidCallback onHelp,
   ) {
+    final colors = Theme.of(context).colorScheme;
     return Row(
       children: [
-        Icon(
-          icon,
-          size: 20,
-          color: LegacyThemeColors.primary(context, Colors.blue[700]!),
-        ),
-        const SizedBox(width: 8),
+        Icon(icon, size: 17, color: colors.primary),
+        const SizedBox(width: 7),
         Text(
           title,
           style: TextStyle(
-            fontSize: 16,
-            fontWeight: FontWeight.bold,
-            color: LegacyThemeColors.text(context, Colors.grey[800]!),
+            fontSize: 13,
+            fontWeight: FontWeight.w600,
+            color: colors.onSurfaceVariant,
           ),
         ),
         const SizedBox(width: 6),
@@ -562,8 +563,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
     }
 
     return Card(
-      elevation: 2,
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
       child: Padding(
         padding: const EdgeInsets.all(16),
         child: Column(
@@ -891,8 +890,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
   /// 打卡提醒设置卡片
   Widget _buildPunchReminderSettings() {
     return Card(
-      elevation: 2,
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
       child: Padding(
         padding: const EdgeInsets.all(16),
         child: Column(
@@ -1414,8 +1411,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
   /// 震动反馈设置卡片
   Widget _buildHapticSettings() {
     return Card(
-      elevation: 2,
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
       child: Padding(
         padding: const EdgeInsets.all(16),
         child: Column(
@@ -1575,8 +1570,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
   /// 午休时间设置卡片
   Widget _buildLunchTimeSettings() {
     return Card(
-      elevation: 2,
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
       child: Padding(
         padding: const EdgeInsets.all(16),
         child: Column(
@@ -1676,8 +1669,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
   /// 跨天打卡提醒设置卡片
   Widget _buildCrossDaySettings() {
     return Card(
-      elevation: 2,
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
       child: Padding(
         padding: const EdgeInsets.all(16),
         child: Column(
@@ -1872,8 +1863,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
   /// 账号管理设置卡片
   Widget _buildAccountSettings() {
     return Card(
-      elevation: 2,
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
       child: Padding(
         padding: const EdgeInsets.all(16),
         child: Column(
@@ -1966,8 +1955,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
   /// 帮助与反馈设置卡片
   Widget _buildHelpSettings() {
     return Card(
-      elevation: 2,
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
       child: Padding(
         padding: const EdgeInsets.all(16),
         child: Column(
@@ -2109,8 +2096,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
         : '当前版本 ${_installedAppVersion!.displayName}';
 
     return Card(
-      elevation: 2,
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
       child: InkWell(
         onTap: _isCheckingUpdate ? null : _checkForUpdate,
         borderRadius: BorderRadius.circular(12),
@@ -2390,8 +2375,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
   /// 开发者选项设置卡片
   Widget _buildDeveloperSettings() {
     return Card(
-      elevation: 2,
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
       child: Padding(
         padding: const EdgeInsets.all(16),
         child: Column(

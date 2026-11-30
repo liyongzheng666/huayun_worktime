@@ -54,7 +54,7 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    await tester.tap(find.text('一键填报近一周日报'));
+    await tester.tap(find.byKey(const ValueKey('work-log-weekly-submit-action')));
     await tester.pumpAndSettle();
 
     expect(find.text('请先补填更早的日报'), findsOneWidget);

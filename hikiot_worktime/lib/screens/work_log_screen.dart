@@ -1,5 +1,4 @@
 import 'dart:async';
-import '../models/boss_report_status.dart';
 import 'dart:convert';
 import 'dart:io';
 
@@ -9,33 +8,38 @@ import 'package:flutter/services.dart';
 
 import '../core/theme/legacy_theme_colors.dart';
 import '../core/theme/theme.dart';
-import '../services/storage_service.dart';
-import '../services/work_log_repository.dart';
-import '../utils/date_helper.dart';
-import '../utils/haptic_utils.dart';
-import '../utils/work_log_csv_parser.dart';
-import '../utils/work_log_edit_script.dart';
-import '../utils/work_log_auditor_lookup.dart';
-import '../utils/work_log_project_list_lookup.dart';
-import '../utils/work_time_calculator.dart';
-import '../utils/perf_frame_probe.dart';
-import '../services/boss_session_runner.dart';
-import '../services/boss_login_coordinator.dart';
+import '../models/boss_report_status.dart';
+import '../models/today_wrap_up.dart';
 import '../services/boss_hours_auto_refresh_service.dart';
-import '../services/work_log_submit_service.dart';
+import '../services/boss_login_coordinator.dart';
+import '../services/boss_session_runner.dart';
 import '../services/monthly_report_balance_service.dart';
+import '../services/storage_service.dart';
 import '../services/weekly_report_plan_service.dart';
 import '../services/weekly_report_submit_service.dart';
-import '../models/today_wrap_up.dart';
+import '../services/work_log_repository.dart';
+import '../services/work_log_submit_service.dart';
+import '../utils/date_helper.dart';
+import '../utils/haptic_utils.dart';
+import '../utils/perf_frame_probe.dart';
+import '../utils/work_log_auditor_lookup.dart';
+import '../utils/work_log_csv_parser.dart';
+import '../utils/work_log_edit_script.dart';
+import '../utils/work_log_project_list_lookup.dart';
+import '../utils/work_time_calculator.dart';
 import '../widgets/boss_constants_dialog.dart';
-import '../widgets/work_log_auditor_picker_dialog.dart';
-import '../widgets/work_log_project_picker_dialog.dart';
-import '../widgets/work_log_confirm_dialog.dart';
-import '../widgets/work_log_edit_dialog.dart';
 import '../widgets/monthly_report_balance_dialog.dart';
+import '../widgets/quick_action_capsule.dart';
 import '../widgets/week_strip.dart';
 import '../widgets/weekly_report_dialog.dart';
+import '../widgets/work_log_auditor_picker_dialog.dart';
+import '../widgets/work_log_confirm_dialog.dart';
+import '../widgets/work_log_edit_dialog.dart';
+import '../widgets/work_log_project_picker_dialog.dart';
 import 'work_report_webview_screen.dart';
+
+/// 顶栏「···」更多操作菜单项
+enum _WorkLogMenuAction { loginBoss, editConstants, openWeb }
 
 /// 工作日志填报页
 ///
@@ -1101,31 +1105,97 @@ class WorkLogScreenState extends State<WorkLogScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    final busy = _loading || _submitting || _editingSubmitted;
+
     return Scaffold(
       appBar: AppBar(
-        title: const Text('工作日志'),
-        backgroundColor: LegacyThemeColors.surface(context, AppColors.primary),
-        foregroundColor: LegacyThemeColors.text(context, AppColors.onPrimary),
+        backgroundColor: colors.surface,
+        foregroundColor: colors.onSurface,
+        surfaceTintColor: Colors.transparent,
+        elevation: 0,
+        scrolledUnderElevation: 0,
+        title: FittedBox(
+          fit: BoxFit.scaleDown,
+          alignment: Alignment.centerLeft,
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Text(
+                '工作日志',
+                style: TextStyle(fontSize: 19, fontWeight: FontWeight.w600),
+              ),
+              if (_totalCount > 0) ...[
+                const SizedBox(width: 8),
+                Text(
+                  '已载入 $_totalCount 条',
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w400,
+                    color: colors.onSurfaceVariant,
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
         actions: [
-          IconButton(
-            icon: const Icon(Icons.manage_accounts_outlined),
-            tooltip: 'BOSS 登录与密码记忆',
-            onPressed: _weeklyProgress == null ? _loginBossFromConfig : null,
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 8),
+            child: TextButton(
+              onPressed: _weeklyProgress == null ? _importCsv : null,
+              style: TextButton.styleFrom(
+                backgroundColor: colors.surfaceContainerLow,
+                foregroundColor: colors.primary,
+                padding: const EdgeInsets.symmetric(horizontal: 12),
+                minimumSize: const Size(0, 32),
+                shape: const StadiumBorder(),
+                textStyle: const TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w500,
+                ),
+              ),
+              child: const Text('导入 CSV'),
+            ),
           ),
-          IconButton(
-            icon: const Icon(Icons.balance),
-            tooltip: '整月工时建议',
-            onPressed: _balanceLoading ? null : _previewMonthlyBalance,
-          ),
-          IconButton(
-            icon: const Icon(Icons.tune),
-            tooltip: 'BOSS 提交配置',
-            onPressed: _weeklyProgress == null ? _editBossConstants : null,
-          ),
-          IconButton(
-            icon: const Icon(Icons.file_upload_outlined),
-            tooltip: '导入 CSV',
-            onPressed: _weeklyProgress == null ? _importCsv : null,
+          PopupMenuButton<_WorkLogMenuAction>(
+            icon: const Icon(Icons.more_horiz_rounded),
+            tooltip: '更多操作',
+            enabled: _weeklyProgress == null,
+            onSelected: _handleMenuAction,
+            itemBuilder: (_) => const [
+              PopupMenuItem(
+                value: _WorkLogMenuAction.loginBoss,
+                child: Row(
+                  children: [
+                    Icon(Icons.manage_accounts_outlined, size: 18),
+                    SizedBox(width: 10),
+                    Text('BOSS 登录与密码记忆'),
+                  ],
+                ),
+              ),
+              PopupMenuItem(
+                value: _WorkLogMenuAction.editConstants,
+                child: Row(
+                  children: [
+                    Icon(Icons.tune, size: 18),
+                    SizedBox(width: 10),
+                    Text('BOSS 提交配置'),
+                  ],
+                ),
+              ),
+              PopupMenuDivider(),
+              PopupMenuItem(
+                value: _WorkLogMenuAction.openWeb,
+                child: Row(
+                  children: [
+                    Icon(Icons.open_in_browser_outlined, size: 18),
+                    SizedBox(width: 10),
+                    Text('打开 BOSS 网页'),
+                  ],
+                ),
+              ),
+            ],
           ),
         ],
       ),
@@ -1137,14 +1207,12 @@ class WorkLogScreenState extends State<WorkLogScreen> {
           : RefreshIndicator(
               onRefresh: _reload,
               child: ListView(
-                padding: const EdgeInsets.all(12),
+                padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
                 children: [
                   if (!_bossConfigured) ...[
                     _buildConfigPrompt(),
                     const SizedBox(height: 12),
                   ],
-                  _buildImportCard(),
-                  const SizedBox(height: 12),
                   WeekStrip(
                     key: _weekStripKey,
                     selectedDate: _selectedDate,
@@ -1152,10 +1220,9 @@ class WorkLogScreenState extends State<WorkLogScreen> {
                     loadWeek: _repository.loadWeek,
                   ),
                   const SizedBox(height: 12),
-                  _buildHoursCard(),
+                  _buildQuickActionsRow(busy: busy),
                   const SizedBox(height: 12),
-                  _buildEntryCard(),
-                  const SizedBox(height: 12),
+                  _buildReportPreviewCard(),
                 ],
               ),
             ),
@@ -1163,15 +1230,48 @@ class WorkLogScreenState extends State<WorkLogScreen> {
     );
   }
 
-  /// 底部常驻的提交栏。
-  ///
-  /// 提交是这个页面唯一的主操作，原先它是每日工时页 AppBar 上的一个小图标，
-  /// 藏在最上面很容易被忽略。改为常驻底栏的整宽按钮，位置固定、面积足够大，
-  /// 不像悬浮按钮那样会飘在内容上或被误当成装饰。
-  ///
-  /// 按钮上带日期：日期栏可以往前翻，不写清楚容易在翻到别的日期后
-  /// 误以为提交的是今天。
+  void _handleMenuAction(_WorkLogMenuAction action) {
+    switch (action) {
+      case _WorkLogMenuAction.loginBoss:
+        unawaited(_loginBossFromConfig());
+      case _WorkLogMenuAction.editConstants:
+        unawaited(_editBossConstants());
+      case _WorkLogMenuAction.openWeb:
+        unawaited(_openReportSystem());
+    }
+  }
+
+  /// 方案 B 快捷双胶囊条：整月建议 + 批量填本周，一眼可见且不挤占底栏。
+  Widget _buildQuickActionsRow({required bool busy}) {
+    return Row(
+      children: [
+        Expanded(
+          child: QuickActionCapsule(
+            key: const ValueKey('work-log-monthly-balance-action'),
+            icon: Icons.balance_outlined,
+            title: '整月建议',
+            subtitle: '余额与配平',
+            loading: _balanceLoading,
+            onTap: _balanceLoading ? null : _previewMonthlyBalance,
+          ),
+        ),
+        const SizedBox(width: 10),
+        Expanded(
+          child: QuickActionCapsule(
+            key: const ValueKey('work-log-weekly-submit-action'),
+            icon: Icons.date_range_outlined,
+            title: '批量填本周',
+            subtitle: _weeklyProgress ?? '近一周均衡补填',
+            onTap: busy || _balanceLoading ? null : _submitWeek,
+          ),
+        ),
+      ],
+    );
+  }
+
+  /// 底部单行双按钮栏：左带字次操作（打开 BOSS 网页），右主按钮（提交/编辑日志）。
   Widget _buildSubmitBar() {
+    final colors = Theme.of(context).colorScheme;
     final canSubmit = _draft?.hasEntry == true;
     final date = _selectedDate;
     final canEdit = _submittedObjectId != null;
@@ -1181,14 +1281,10 @@ class WorkLogScreenState extends State<WorkLogScreen> {
     return SafeArea(
       top: false,
       child: Container(
-        padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+        padding: const EdgeInsets.fromLTRB(16, 10, 16, 10),
         decoration: BoxDecoration(
-          color: Theme.of(context).colorScheme.surface,
-          border: Border(
-            top: BorderSide(
-              color: LegacyThemeColors.border(context, Colors.grey.shade300),
-            ),
-          ),
+          color: colors.surface,
+          border: Border(top: BorderSide(color: colors.outlineVariant)),
         ),
         child: Column(
           mainAxisSize: MainAxisSize.min,
@@ -1203,21 +1299,30 @@ class WorkLogScreenState extends State<WorkLogScreen> {
                       : 'CSV 中没有 ${DateHelper.formatDate(date)} 的记录',
                   style: TextStyle(
                     fontSize: 12,
-                    color: LegacyThemeColors.muted(context, Colors.grey[600]!),
+                    color: colors.onSurfaceVariant,
                   ),
                   textAlign: TextAlign.center,
                 ),
               ),
             Row(
               children: [
-                // 次要操作：只想看看网页、不提交时用
-                OutlinedButton(
+                OutlinedButton.icon(
                   onPressed: _weeklyProgress == null ? _openReportSystem : null,
                   style: OutlinedButton.styleFrom(
-                    minimumSize: const Size(52, 52),
-                    padding: EdgeInsets.zero,
+                    foregroundColor: colors.onSurface,
+                    side: BorderSide(color: colors.outlineVariant),
+                    minimumSize: const Size(0, 48),
+                    padding: const EdgeInsets.symmetric(horizontal: 14),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    textStyle: const TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w500,
+                    ),
                   ),
-                  child: const Icon(Icons.open_in_browser),
+                  icon: const Icon(Icons.open_in_browser_outlined, size: 16),
+                  label: const Text('BOSS'),
                 ),
                 const SizedBox(width: 10),
                 Expanded(
@@ -1241,16 +1346,19 @@ class WorkLogScreenState extends State<WorkLogScreen> {
                           }
                         : null,
                     style: FilledButton.styleFrom(
-                      minimumSize: const Size(0, 52),
+                      minimumSize: const Size(0, 48),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(12),
+                      ),
                       textStyle: const TextStyle(
-                        fontSize: 16,
-                        fontWeight: FontWeight.bold,
+                        fontSize: 14.5,
+                        fontWeight: FontWeight.w600,
                       ),
                     ),
                     icon: busy && _weeklyProgress == null
                         ? const SizedBox(
-                            width: 18,
-                            height: 18,
+                            width: 17,
+                            height: 17,
                             child: CircularProgressIndicator(strokeWidth: 2),
                           )
                         : Icon(
@@ -1258,7 +1366,8 @@ class WorkLogScreenState extends State<WorkLogScreen> {
                                 ? Icons.edit_note
                                 : canViewReported
                                 ? Icons.open_in_browser
-                                : Icons.rocket_launch,
+                                : Icons.send_rounded,
+                            size: 17,
                           ),
                     label: Text(
                       _submitting && _weeklyProgress == null
@@ -1277,188 +1386,106 @@ class WorkLogScreenState extends State<WorkLogScreen> {
                 ),
               ],
             ),
-            SizedBox(
-              width: double.infinity,
-              child: OutlinedButton.icon(
-                onPressed: busy || _balanceLoading ? null : _submitWeek,
-                icon: const Icon(Icons.date_range_outlined),
-                label: Text(_weeklyProgress ?? '一键填报近一周日报'),
-              ),
-            ),
           ],
         ),
       ),
     );
   }
 
-  /// BOSS 提交配置未就绪时的引导卡片。
+  /// BOSS 提交配置未就绪时的扁平柔和引导条。
   ///
-  /// 刻意**不**把「手工填三个 ID」当主入口：用户没有义务知道
-  /// `PROJECT_xxxxxxxx` 是什么，更没义务去哪里翻出来。正常打开一次日志系统，
+  /// 刻意**不**把「手工填三个 ID」当主入口：正常打开一次日志系统，
   /// APP 会在后台从网页会话里自己学到。手工填写只作为学不到时的兜底。
   Widget _buildConfigPrompt() {
-    // 与「每日工时」页的跨天打卡提示卡同一形态：
-    // 浅色底 + 同色描边 + 同色图标，elevation 与其它卡片一致
-    return Card(
-      elevation: 2,
-      color: LegacyThemeColors.panel(context, AppColors.warningLight),
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(12),
-        side: BorderSide(color: AppColors.warning),
+    final colors = Theme.of(context).colorScheme;
+    return Container(
+      decoration: BoxDecoration(
+        color: LegacyThemeColors.panel(context, AppColors.warningLight),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(
+          color: AppColors.warning.withValues(alpha: 0.65),
+        ),
       ),
-      child: Padding(
-        padding: const EdgeInsets.all(14),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                Icon(
-                  Icons.auto_fix_high,
-                  size: 20,
-                  color: AppColors.warningDark,
-                ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        'BOSS 提交配置未就绪',
-                        style: TextStyle(
-                          fontSize: 14,
-                          fontWeight: FontWeight.w600,
-                          color: AppColors.warningDark,
-                        ),
+      padding: const EdgeInsets.all(14),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(
+                Icons.auto_fix_high,
+                size: 19,
+                color: AppColors.warningDark,
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'BOSS 提交配置未就绪',
+                      style: TextStyle(
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w600,
+                        color: AppColors.warningDark,
                       ),
-                      const SizedBox(height: 2),
-                      Text(
-                        '可直接在后台登录；首次提交时 App 会自动获取项目和审核人，'
-                        '不需要先打开 BOSS 网页。',
-                        style: TextStyle(
-                          fontSize: 12,
-                          color: AppColors.warningDark,
-                        ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      '可直接在后台登录；首次提交时 App 会自动获取项目和审核人，'
+                      '不需要先打开 BOSS 网页。',
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: AppColors.warningDark,
                       ),
-                    ],
-                  ),
+                    ),
+                  ],
                 ),
-              ],
-            ),
-            const SizedBox(height: 6),
-            Row(
-              mainAxisAlignment: MainAxisAlignment.end,
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Align(
+            alignment: Alignment.centerRight,
+            child: Wrap(
+              alignment: WrapAlignment.end,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              spacing: 6,
+              runSpacing: 6,
               children: [
                 TextButton(
                   onPressed: _editBossConstants,
+                  style: TextButton.styleFrom(
+                    foregroundColor: colors.onSurfaceVariant,
+                  ),
                   child: const Text('手工填写', style: TextStyle(fontSize: 12)),
                 ),
-                const SizedBox(width: 4),
                 FilledButton.icon(
                   onPressed: _loginBossFromConfig,
-                  icon: const Icon(Icons.login, size: 16),
+                  icon: const Icon(Icons.login, size: 15),
                   label: const Text('登录 BOSS', style: TextStyle(fontSize: 12)),
                   style: FilledButton.styleFrom(
                     visualDensity: VisualDensity.compact,
-                  ),
-                ),
-              ],
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  /// 统一的卡片外壳：彩色图标 + 加粗标题 + 可选右侧操作 + 内容。
-  ///
-  /// 前两个页签的卡片都是「elevation 2 / 圆角 12 / 彩色图标配加粗标题」这套，
-  /// 本页原先各写各的，三个页签风格对不上。收敛到同一个外壳，
-  /// 以后再加卡片也不会又长出第四种样式。
-  Widget _buildSectionCard({
-    required IconData icon,
-    required Color iconColor,
-    required String title,
-    Widget? trailing,
-    required Widget child,
-  }) {
-    return Card(
-      elevation: 2,
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-      child: Padding(
-        padding: const EdgeInsets.all(14),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                Icon(icon, size: 20, color: iconColor),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    title,
-                    style: const TextStyle(
-                      fontSize: 14,
-                      fontWeight: FontWeight.w600,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 14,
+                      vertical: 10,
                     ),
                   ),
                 ),
-                ?trailing,
               ],
             ),
-            const SizedBox(height: 10),
-            child,
-          ],
-        ),
+          ),
+        ],
       ),
     );
   }
 
-  Widget _buildImportCard() {
-    final hasData = _totalCount > 0;
-    return _buildSectionCard(
-      icon: hasData ? Icons.description : Icons.upload_file,
-      iconColor: hasData
-          ? LegacyThemeColors.primary(context, Colors.teal[700]!)
-          : LegacyThemeColors.muted(context, Colors.grey),
-      title: hasData ? '已导入 $_totalCount 条日志' : '尚未导入日志 CSV',
-      trailing: TextButton(onPressed: _importCsv, child: const Text('导入')),
-      child: Text(
-        hasData
-            ? '${_sourceName ?? '未知文件'}'
-                  '${_importedAt == null ? '' : ' · ${DateHelper.formatDate(_importedAt!)}'}'
-            : '点右上角或此处的导入按钮选择 CSV 文件',
-        style: TextStyle(
-          fontSize: 12,
-          color: LegacyThemeColors.muted(context, Colors.grey[600]!),
-        ),
-      ),
-    );
-  }
+  /// 合一式「日报确认单」卡片：上半区为工时与 BOSS 填报状态，下半区为日志内容。
+  Widget _buildReportPreviewCard() {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final dark = theme.brightness == Brightness.dark;
 
-  /// 月度页统计芯片的同款样式，用于短标签。
-  Widget _buildChip(String label, Color color) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-      decoration: BoxDecoration(
-        color: color.withValues(alpha: 0.1),
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: color.withValues(alpha: 0.3)),
-      ),
-      child: Text(
-        label,
-        style: TextStyle(
-          fontSize: 12,
-          fontWeight: FontWeight.w500,
-          color: color.withValues(alpha: 0.9),
-        ),
-      ),
-    );
-  }
-
-  /// 工作时长卡片，数据来自打卡记录，与「每日工时」页同一口径、同一种呈现：
-  /// 大号彩色数字加单位，下面跟打卡区间。
-  Widget _buildHoursCard() {
     final report = BossReportStatus(
       hours: _reportedHours,
       confirmed: _reportedConfirmed && !_bossUnavailable && !_bossRefreshing,
@@ -1470,266 +1497,390 @@ class WorkLogScreenState extends State<WorkLogScreen> {
     final display = hasHours
         ? WorkTimeCalculator.formatHours(hours!.hours!)
         : '--';
-    final color = hasHours
-        ? LegacyThemeColors.primary(context, Colors.indigo[700]!)
-        : LegacyThemeColors.muted(context, Colors.grey);
 
-    return _buildSectionCard(
-      icon: Icons.timer_outlined,
-      iconColor: color,
-      title: '工作时长',
-      trailing: hasHours
-          ? IconButton(
-              icon: const Icon(Icons.copy, size: 18),
-              tooltip: '复制工作时长',
-              visualDensity: VisualDensity.compact,
-              onPressed: () => _copy('工作时长', display),
-            )
-          : null,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Wrap(
-            crossAxisAlignment: WrapCrossAlignment.center,
-            spacing: 8,
-            children: [
-              Text(
-                report.hasPositiveHours
-                    ? report.state == BossReportState.reported
-                          ? 'BOSS 已填报'
-                          : '上次已填报'
-                    : '华天日报',
-                style: Theme.of(context).textTheme.labelLarge,
-              ),
-              Text(
-                report.hasPositiveHours
-                    ? '${WorkTimeCalculator.formatHours(_reportedHours!)} 小时'
-                    : report.statusText,
-                key: const ValueKey('reported-boss-hours'),
-                style: TextStyle(
-                  fontWeight: FontWeight.w600,
-                  color: Theme.of(context).colorScheme.primary,
-                ),
-              ),
-              if (_bossRefreshing)
-                const SizedBox.square(
-                  dimension: 12,
-                  child: CircularProgressIndicator(strokeWidth: 1.5),
-                ),
-            ],
-          ),
-          if (report.state == BossReportState.unknown &&
-              report.hasPositiveHours)
-            Text('当前填报状态待确认', style: Theme.of(context).textTheme.bodySmall),
-          if (_bossUnavailable)
-            Text(
-              '本次未能更新，保留上次记录；可登录 BOSS 后重试。',
-              style: Theme.of(context).textTheme.bodySmall,
-            ),
-          const SizedBox(height: 12),
-          Text('打卡工时', style: Theme.of(context).textTheme.labelMedium),
-          const SizedBox(height: 4),
-          // 大号数字容易在字体放大时溢出，整体缩放而不是裁切
-          FittedBox(
-            fit: BoxFit.scaleDown,
-            alignment: Alignment.centerLeft,
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.baseline,
-              textBaseline: TextBaseline.alphabetic,
-              children: [
-                Text(
-                  display,
-                  style: TextStyle(
-                    fontSize: 30,
-                    height: 1.1,
-                    fontWeight: FontWeight.bold,
-                    color: color,
-                  ),
-                ),
-                const SizedBox(width: 6),
-                Text(
-                  hasHours ? '小时' : '未获取到打卡',
-                  style: TextStyle(
-                    fontSize: 14,
-                    fontWeight: FontWeight.w500,
-                    color: color.withValues(alpha: 0.8),
-                  ),
-                ),
-              ],
-            ),
-          ),
-          if (hasHours && (hours!.checkIn != null || hours.checkOut != null))
-            Padding(
-              padding: const EdgeInsets.only(top: 6),
-              child: Row(
-                children: [
-                  Icon(Icons.login, size: 14, color: Colors.green[600]),
-                  const SizedBox(width: 4),
-                  Text(
-                    hours.checkIn ?? '--:--',
-                    style: TextStyle(
-                      fontSize: 13,
-                      color: LegacyThemeColors.muted(
-                        context,
-                        Colors.grey[700]!,
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 12),
-                  Icon(Icons.logout, size: 14, color: Colors.orange[600]),
-                  const SizedBox(width: 4),
-                  Text(
-                    hours.checkOut ?? '--:--',
-                    style: TextStyle(
-                      fontSize: 13,
-                      color: LegacyThemeColors.muted(
-                        context,
-                        Colors.grey[700]!,
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildEntryCard() {
     final entry = _draft?.entry;
     final submitted = _submittedRecord;
-
-    if (entry == null) {
-      return Card(
-        elevation: 2,
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-        child: Padding(
-          padding: const EdgeInsets.all(24),
-          child: Column(
-            children: [
-              Icon(
-                Icons.event_busy,
-                size: 40,
-                color: LegacyThemeColors.border(context, Colors.grey[400]!),
-              ),
-              const SizedBox(height: 12),
-              Text(
-                _totalCount == 0
-                    ? '请先导入日志 CSV'
-                    : 'CSV 中没有 ${_draft?.date ?? ''} 的记录',
-                style: TextStyle(
-                  fontSize: 14,
-                  color: LegacyThemeColors.muted(context, Colors.grey[600]!),
-                ),
-                textAlign: TextAlign.center,
-              ),
-            ],
-          ),
-        ),
-      );
-    }
-
-    return _buildSectionCard(
-      icon: _submittedObjectId == null ? Icons.notes : Icons.task_alt,
-      iconColor: _submittedObjectId == null
-          ? Colors.deepPurple[400]!
-          : Colors.green[700]!,
-      title: _submittedObjectId == null ? '日志内容' : '已提交日志',
-      trailing: _submittedObjectId == null
-          ? null
-          : TextButton.icon(
-              onPressed: _editingSubmitted || _submitting
-                  ? null
-                  : _editSubmittedLog,
-              icon: const Icon(Icons.edit, size: 16),
-              label: const Text('编辑'),
-            ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          _buildField('标题', submitted?.title ?? entry.title, emphasize: true),
-          _buildField(
-            '工作内容',
-            submitted?.content ?? entry.content,
-            multiline: true,
-          ),
-          _buildField(
-            '项目名称',
-            submitted?.projectName.isNotEmpty == true
-                ? submitted!.projectName
-                : entry.projectName,
-          ),
-          const SizedBox(height: 4),
-          // 类型、阶段、活动都是短标签，做成芯片比三行「标签+值」清爽得多，
-          // 也和月度页的统计芯片对上了
-          Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            children: [
-              if (entry.workType.isNotEmpty)
-                _buildChip(entry.workType, Colors.deepPurple[400]!),
-              if (entry.stage.isNotEmpty)
-                _buildChip(
-                  entry.stage,
-                  LegacyThemeColors.primary(context, Colors.blue[700]!),
-                ),
-              if (entry.activity.isNotEmpty)
-                _buildChip(entry.activity, Colors.teal[700]!),
-            ],
-          ),
-        ],
-      ),
+    final headerTint = Color.alphaBlend(
+      colors.primary.withValues(alpha: dark ? 0.14 : 0.06),
+      colors.surfaceContainerLow,
     );
-  }
 
-  Widget _buildField(
-    String label,
-    String value, {
-    bool multiline = false,
-    bool emphasize = false,
-  }) {
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 12),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
+    return Container(
+      decoration: BoxDecoration(
+        color: colors.surfaceContainerLow,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: colors.outlineVariant),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Expanded(
+          // 上半区：打卡工时与 BOSS 填报状态
+          Container(
+            color: headerTint,
+            padding: const EdgeInsets.all(16),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(
-                  label,
-                  style: TextStyle(
-                    fontSize: 11,
-                    color: LegacyThemeColors.muted(context, Colors.grey[500]!),
-                  ),
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Expanded(
+                      // 保持「打卡工时」与数字在同一个祖先 Column 内，便于核对与测试定位。
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            '打卡工时',
+                            style: TextStyle(
+                              fontSize: 11,
+                              color: colors.onSurfaceVariant,
+                            ),
+                          ),
+                          const SizedBox(height: 4),
+                          InkWell(
+                            onTap: hasHours
+                                ? () => _copy('工作时长', display)
+                                : null,
+                            borderRadius: BorderRadius.circular(6),
+                            child: FittedBox(
+                              fit: BoxFit.scaleDown,
+                              alignment: Alignment.centerLeft,
+                              child: Row(
+                                crossAxisAlignment: CrossAxisAlignment.baseline,
+                                textBaseline: TextBaseline.alphabetic,
+                                children: [
+                                  Text(
+                                    display,
+                                    style: TextStyle(
+                                      fontSize: 26,
+                                      height: 1.05,
+                                      fontWeight: FontWeight.w700,
+                                      fontFeatures: const [
+                                        FontFeature.tabularFigures(),
+                                      ],
+                                      color: hasHours
+                                          ? colors.onSurface
+                                          : colors.onSurfaceVariant,
+                                    ),
+                                  ),
+                                  const SizedBox(width: 5),
+                                  Text(
+                                    hasHours ? '小时' : '未获取到打卡',
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      color: colors.onSurfaceVariant,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                          if (hasHours &&
+                              (hours!.checkIn != null ||
+                                  hours.checkOut != null))
+                            Padding(
+                              padding: const EdgeInsets.only(top: 6),
+                              child: Text(
+                                '上班 ${hours.checkIn ?? '--:--'} · '
+                                '下班 ${hours.checkOut ?? '--:--'}',
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  fontFeatures: const [
+                                    FontFeature.tabularFigures(),
+                                  ],
+                                  color: colors.onSurfaceVariant,
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Flexible(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.end,
+                        children: [
+                          Text(
+                            report.hasPositiveHours
+                                ? report.state == BossReportState.reported
+                                      ? 'BOSS 已填报'
+                                      : '上次已填报'
+                                : '华天日报',
+                            style: TextStyle(
+                              fontSize: 11,
+                              color: colors.onSurfaceVariant,
+                            ),
+                            textAlign: TextAlign.right,
+                          ),
+                          const SizedBox(height: 6),
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 5,
+                            ),
+                            decoration: BoxDecoration(
+                              color: report.hasPositiveHours
+                                  ? colors.primary.withValues(
+                                      alpha: dark ? 0.22 : 0.12,
+                                    )
+                                  : colors.onSurface.withValues(alpha: 0.06),
+                              borderRadius: BorderRadius.circular(99),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Flexible(
+                                  child: Text(
+                                    report.hasPositiveHours
+                                        ? '${WorkTimeCalculator.formatHours(_reportedHours!)} 小时'
+                                        : report.statusText,
+                                    key: const ValueKey('reported-boss-hours'),
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w600,
+                                      color: report.hasPositiveHours
+                                          ? colors.primary
+                                          : colors.onSurfaceVariant,
+                                    ),
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                ),
+                                if (_bossRefreshing) ...[
+                                  const SizedBox(width: 6),
+                                  const SizedBox.square(
+                                    dimension: 11,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 1.5,
+                                    ),
+                                  ),
+                                ],
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
                 ),
-                const SizedBox(height: 3),
-                Text(
-                  value.isEmpty ? '-' : value,
-                  style: TextStyle(
-                    fontSize: emphasize ? 15 : 14,
-                    height: 1.5,
-                    fontWeight: emphasize ? FontWeight.bold : FontWeight.normal,
-                    color: LegacyThemeColors.text(context, Colors.grey[850]!),
+                if (report.state == BossReportState.unknown &&
+                    report.hasPositiveHours)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 8),
+                    child: Text(
+                      '当前填报状态待确认',
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        color: colors.onSurfaceVariant,
+                      ),
+                    ),
                   ),
-                  maxLines: multiline ? null : 2,
-                  overflow: multiline ? null : TextOverflow.ellipsis,
-                ),
+                if (_bossUnavailable)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 6),
+                    child: Text(
+                      '本次未能更新，保留上次记录；可登录 BOSS 后重试。',
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        color: colors.onSurfaceVariant,
+                      ),
+                    ),
+                  ),
               ],
             ),
           ),
-          const SizedBox(width: 8),
-          IconButton(
-            icon: const Icon(Icons.copy, size: 18),
-            tooltip: '复制$label',
-            visualDensity: VisualDensity.compact,
-            onPressed: value.isEmpty ? null : () => _copy(label, value),
+          Divider(height: 1, color: colors.outlineVariant),
+          // 下半区：日志标题、正文、项目与来源页脚
+          Padding(
+            padding: const EdgeInsets.all(16),
+            child: entry == null
+                ? _buildEmptyEntryContent()
+                : _buildFilledEntryContent(
+                    entry: entry,
+                    submitted: submitted,
+                    hoursDisplay: hasHours ? display : null,
+                  ),
           ),
         ],
       ),
     );
+  }
+
+  Widget _buildEmptyEntryContent() {
+    final colors = Theme.of(context).colorScheme;
+    final noCsv = _totalCount == 0;
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 14),
+      child: Column(
+        children: [
+          Icon(
+            Icons.description_outlined,
+            size: 32,
+            color: colors.onSurfaceVariant.withValues(alpha: 0.65),
+          ),
+          const SizedBox(height: 10),
+          Text(
+            noCsv ? '尚未导入日志 CSV' : 'CSV 中没有 ${_draft?.date ?? ''} 的记录',
+            style: TextStyle(fontSize: 13.5, color: colors.onSurfaceVariant),
+            textAlign: TextAlign.center,
+          ),
+          if (noCsv) ...[
+            const SizedBox(height: 12),
+            FilledButton.tonalIcon(
+              onPressed: _importCsv,
+              icon: const Icon(Icons.file_upload_outlined, size: 17),
+              label: const Text('选择 CSV 文件'),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildFilledEntryContent({
+    required WorkLogEntry entry,
+    required BossWorkLogRecord? submitted,
+    required String? hoursDisplay,
+  }) {
+    final colors = Theme.of(context).colorScheme;
+    final title = submitted?.title ?? entry.title;
+    final content = submitted?.content ?? entry.content;
+    final projectName = submitted?.projectName.isNotEmpty == true
+        ? submitted!.projectName
+        : entry.projectName;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Expanded(
+              child: Text(
+                title.isEmpty ? '-' : title,
+                style: TextStyle(
+                  fontSize: 15.5,
+                  height: 1.35,
+                  fontWeight: FontWeight.w600,
+                  color: colors.onSurface,
+                ),
+              ),
+            ),
+            const SizedBox(width: 8),
+            IconButton(
+              icon: const Icon(Icons.copy_rounded, size: 17),
+              tooltip: '复制日志内容',
+              visualDensity: VisualDensity.compact,
+              style: IconButton.styleFrom(
+                backgroundColor: colors.onSurface.withValues(alpha: 0.05),
+                foregroundColor: colors.onSurfaceVariant,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(10),
+                ),
+              ),
+              onPressed: () => _copy(
+                '日志内容',
+                _formatCopyableLog(
+                  title: title,
+                  content: content,
+                  projectName: projectName,
+                  hoursDisplay: hoursDisplay,
+                ),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 10),
+        Text(
+          content.isEmpty ? '-' : content,
+          style: TextStyle(
+            fontSize: 13.5,
+            height: 1.65,
+            color: colors.onSurface.withValues(alpha: 0.86),
+          ),
+        ),
+        Divider(height: 24, color: colors.outlineVariant),
+        if (projectName.isNotEmpty)
+          Text(
+            '项目 · $projectName',
+            style: TextStyle(fontSize: 12, color: colors.onSurfaceVariant),
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+          ),
+        if (entry.workType.isNotEmpty ||
+            entry.stage.isNotEmpty ||
+            entry.activity.isNotEmpty) ...[
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            children: [
+              if (entry.workType.isNotEmpty) _buildNeutralTag(entry.workType),
+              if (entry.stage.isNotEmpty) _buildNeutralTag(entry.stage),
+              if (entry.activity.isNotEmpty) _buildNeutralTag(entry.activity),
+            ],
+          ),
+        ],
+        if (_totalCount > 0) ...[
+          const SizedBox(height: 12),
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  '素材：${_sourceName ?? '未知文件'}'
+                  '${_importedAt == null ? '' : ' · ${DateHelper.formatDate(_importedAt!)}'}',
+                  style: TextStyle(
+                    fontSize: 11,
+                    color: colors.onSurfaceVariant,
+                  ),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+              TextButton(
+                onPressed: _importCsv,
+                style: TextButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                  minimumSize: const Size(0, 28),
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
+                child: const Text('更换', style: TextStyle(fontSize: 11.5)),
+              ),
+            ],
+          ),
+        ],
+      ],
+    );
+  }
+
+  Widget _buildNeutralTag(String label) {
+    final colors = Theme.of(context).colorScheme;
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+      decoration: BoxDecoration(
+        color: colors.onSurface.withValues(alpha: 0.06),
+        borderRadius: BorderRadius.circular(99),
+      ),
+      child: Text(
+        label,
+        style: TextStyle(fontSize: 11, color: colors.onSurfaceVariant),
+      ),
+    );
+  }
+
+  String _formatCopyableLog({
+    required String title,
+    required String content,
+    required String projectName,
+    required String? hoursDisplay,
+  }) {
+    final lines = <String>[
+      if (title.isNotEmpty) '标题：$title',
+      if (content.isNotEmpty) '内容：$content',
+      if (projectName.isNotEmpty) '项目：$projectName',
+      if (hoursDisplay != null) '工时：$hoursDisplay 小时',
+    ];
+    return lines.join('\n');
   }
 }
 

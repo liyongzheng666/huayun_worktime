@@ -94,7 +94,7 @@ class IosWorkbench extends StatelessWidget {
             child: SingleChildScrollView(
               key: const ValueKey('ios-workbench-scroll'),
               physics: const AlwaysScrollableScrollPhysics(),
-              padding: const EdgeInsets.fromLTRB(24, 0, 24, 16),
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
@@ -103,7 +103,7 @@ class IosWorkbench extends StatelessWidget {
                       DecoratedBox(
                         decoration: BoxDecoration(
                           color: colors.primary,
-                          borderRadius: BorderRadius.circular(6),
+                          borderRadius: BorderRadius.circular(8),
                         ),
                         child: Padding(
                           padding: const EdgeInsets.all(5),
@@ -146,7 +146,7 @@ class IosWorkbench extends StatelessWidget {
                     ],
                   ),
                   Divider(color: colors.outlineVariant, height: 1),
-                  const SizedBox(height: 16),
+                  const SizedBox(height: 14),
                   Wrap(
                     alignment: WrapAlignment.spaceBetween,
                     crossAxisAlignment: WrapCrossAlignment.center,
@@ -187,8 +187,9 @@ class IosWorkbench extends StatelessWidget {
                     decoration: BoxDecoration(
                       color: colors.surfaceContainerLow,
                       border: Border.all(color: colors.outlineVariant),
-                      borderRadius: BorderRadius.circular(10),
+                      borderRadius: BorderRadius.circular(16),
                     ),
+                    clipBehavior: Clip.antiAlias,
                     child: Column(
                       children: [
                         IntrinsicHeight(
@@ -221,7 +222,7 @@ class IosWorkbench extends StatelessWidget {
                         Padding(
                           padding: const EdgeInsets.symmetric(
                             horizontal: 16,
-                            vertical: 9,
+                            vertical: 10,
                           ),
                           child: Row(
                             crossAxisAlignment: CrossAxisAlignment.start,
@@ -289,14 +290,34 @@ class IosWorkbench extends StatelessWidget {
                       ),
                     ],
                   ),
-                  const SizedBox(height: 6),
-                  for (final item in items) _ChecklistRow(item: item),
+                  const SizedBox(height: 8),
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 14,
+                      vertical: 4,
+                    ),
+                    decoration: BoxDecoration(
+                      color: colors.surfaceContainerLow,
+                      border: Border.all(color: colors.outlineVariant),
+                      borderRadius: BorderRadius.circular(16),
+                    ),
+                    child: Column(
+                      children: [
+                        for (var i = 0; i < items.length; i++)
+                          _ChecklistRow(
+                            item: items[i],
+                            showDivider: i < items.length - 1,
+                          ),
+                      ],
+                    ),
+                  ),
                   const SizedBox(height: 12),
                   Container(
                     padding: const EdgeInsets.all(14),
                     decoration: BoxDecoration(
                       color: colors.surfaceContainerLow,
-                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(color: colors.outlineVariant),
+                      borderRadius: BorderRadius.circular(16),
                     ),
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -348,7 +369,7 @@ class IosWorkbench extends StatelessWidget {
           ),
           Container(
             key: const ValueKey('ios-workbench-footer'),
-            padding: const EdgeInsets.fromLTRB(24, 12, 24, 12),
+            padding: const EdgeInsets.fromLTRB(16, 10, 16, 10),
             decoration: BoxDecoration(
               color: colors.surface,
               border: Border(top: BorderSide(color: colors.outlineVariant)),
@@ -371,17 +392,17 @@ class IosWorkbench extends StatelessWidget {
                         },
                   style: FilledButton.styleFrom(
                     padding: const EdgeInsets.symmetric(
-                      horizontal: 16,
+                      horizontal: 18,
                       vertical: 12,
                     ),
                     shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(8),
+                      borderRadius: BorderRadius.circular(12),
                     ),
                   ),
                   child: Text(
                     isRefreshing ? '正在更新…' : status?.actionLabel ?? '刷新确认',
                     textAlign: TextAlign.center,
-                    style: const TextStyle(fontSize: 12),
+                    style: const TextStyle(fontSize: 12.5),
                   ),
                 );
                 final hint = Text(
@@ -459,6 +480,9 @@ class _CheckoutEstimateState extends State<_CheckoutEstimate> {
 
   @override
   Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final dark = theme.brightness == Brightness.dark;
     final now = widget.clock();
     if (!DateHelper.isSameDay(widget.selectedDate, now)) {
       return const SizedBox.shrink();
@@ -472,10 +496,14 @@ class _CheckoutEstimateState extends State<_CheckoutEstimate> {
       _ => null,
     };
     return Container(
-      margin: const EdgeInsets.only(bottom: 10),
+      margin: const EdgeInsets.only(bottom: 12),
       decoration: BoxDecoration(
-        color: Theme.of(context).colorScheme.primaryContainer,
-        borderRadius: BorderRadius.circular(10),
+        color: Color.alphaBlend(
+          colors.primary.withValues(alpha: dark ? 0.14 : 0.08),
+          colors.surfaceContainerLow,
+        ),
+        border: Border.all(color: colors.outlineVariant),
+        borderRadius: BorderRadius.circular(16),
       ),
       child: _Metric(
         label: '如果现在下班 · 预计工时',
@@ -606,17 +634,20 @@ class _WeekStrip extends StatelessWidget {
                       padding: const EdgeInsets.symmetric(vertical: 8),
                       minimumSize: const Size(40, 48),
                       foregroundColor: selected
-                          ? colors.primary
+                          ? colors.onPrimary
                           : colors.onSurfaceVariant,
                       disabledForegroundColor: colors.onSurfaceVariant
                           .withValues(alpha: 0.4),
-                      backgroundColor: selected
-                          ? colors.surfaceContainerLow
-                          : null,
+                      backgroundColor: selected ? colors.primary : null,
                       shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(8),
-                        side: selected
-                            ? BorderSide(color: colors.outlineVariant)
+                        borderRadius: BorderRadius.circular(12),
+                        side: !selected &&
+                                DateHelper.formatDate(date) ==
+                                    DateHelper.formatDate(today)
+                            ? BorderSide(
+                                color: colors.primary.withValues(alpha: 0.6),
+                                width: 1.2,
+                              )
                             : BorderSide.none,
                       ),
                     ),
@@ -648,8 +679,9 @@ class _WeekStrip extends StatelessWidget {
 }
 
 class _ChecklistRow extends StatelessWidget {
-  const _ChecklistRow({required this.item});
+  const _ChecklistRow({required this.item, this.showDivider = true});
   final TodayWrapUpItem item;
+  final bool showDivider;
 
   @override
   Widget build(BuildContext context) {
@@ -662,10 +694,12 @@ class _ChecklistRow extends StatelessWidget {
       TodayWrapUpItemStatus.neutral => Icons.remove_circle_outline_rounded,
     };
     return Container(
-      padding: const EdgeInsets.symmetric(vertical: 7),
-      decoration: BoxDecoration(
-        border: Border(bottom: BorderSide(color: colors.outlineVariant)),
-      ),
+      padding: const EdgeInsets.symmetric(vertical: 9),
+      decoration: showDivider
+          ? BoxDecoration(
+              border: Border(bottom: BorderSide(color: colors.outlineVariant)),
+            )
+          : null,
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [

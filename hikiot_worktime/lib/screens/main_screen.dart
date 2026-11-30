@@ -298,7 +298,9 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
   }
 
   Widget _buildWorkbenchNavigation() {
-    final colors = Theme.of(context).colorScheme;
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final dark = theme.brightness == Brightness.dark;
     const labels = ['今日', '月度', '日志', '我的'];
     const icons = [
       Icons.today_outlined,
@@ -324,22 +326,39 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
                     child: InkWell(
                       onTap: () => _onTabTap(i),
                       child: Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 6),
+                        padding: const EdgeInsets.symmetric(vertical: 4),
                         child: Column(
                           mainAxisSize: MainAxisSize.min,
                           children: [
-                            Icon(
-                              icons[i],
-                              size: 24,
-                              color: i == _currentIndex
-                                  ? colors.primary
-                                  : colors.onSurfaceVariant,
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 14,
+                                vertical: 3,
+                              ),
+                              decoration: BoxDecoration(
+                                color: i == _currentIndex
+                                    ? colors.primary.withValues(
+                                        alpha: dark ? 0.22 : 0.11,
+                                      )
+                                    : Colors.transparent,
+                                borderRadius: BorderRadius.circular(99),
+                              ),
+                              child: Icon(
+                                icons[i],
+                                size: 22,
+                                color: i == _currentIndex
+                                    ? colors.primary
+                                    : colors.onSurfaceVariant,
+                              ),
                             ),
-                            const SizedBox(height: 4),
+                            const SizedBox(height: 3),
                             Text(
                               labels[i],
                               style: TextStyle(
                                 fontSize: 11,
+                                fontWeight: i == _currentIndex
+                                    ? FontWeight.w600
+                                    : FontWeight.normal,
                                 color: i == _currentIndex
                                     ? colors.primary
                                     : colors.onSurfaceVariant,
