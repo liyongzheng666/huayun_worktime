@@ -23,7 +23,7 @@ class IosWorkbench extends StatelessWidget {
     this.summary,
     this.entry,
     this.updatedAt,
-    this.today,
+    this.clock,
     this.isRefreshing = false,
     this.loadFailed = false,
     this.attendanceFailed = false,
@@ -36,7 +36,7 @@ class IosWorkbench extends StatelessWidget {
   final TodayWrapUpSummary? summary;
   final WorkLogEntry? entry;
   final DateTime? updatedAt;
-  final DateTime? today;
+  final DateTime Function()? clock;
   final bool isRefreshing;
   final bool loadFailed;
   final bool attendanceFailed;
@@ -54,6 +54,13 @@ class IosWorkbench extends StatelessWidget {
     final colors = theme.colorScheme;
     final status = summary;
     final log = entry;
+    final now = clock?.call() ?? DateTime.now();
+    final checkIn = WorkTimeCalculator.parseTimeToMinutes(
+      _time(attendanceData?['checkInTime']),
+    );
+    final checkOut = WorkTimeCalculator.parseTimeToMinutes(
+      _time(attendanceData?['checkOutTime']),
+    );
     final items = status == null
         ? const [
             TodayWrapUpItem(
@@ -169,10 +176,19 @@ class IosWorkbench extends StatelessWidget {
                   const SizedBox(height: 12),
                   _WeekStrip(
                     selectedDate: selectedDate,
-                    today: today ?? DateTime.now(),
+                    today: now,
                     onSelectDate: onSelectDate,
                   ),
                   const SizedBox(height: 14),
+                  if (!attendanceFailed &&
+                      checkIn != null &&
+                      checkOut == null &&
+                      DateHelper.isSameDay(selectedDate, now))
+                    _CheckoutEstimate(
+                      selectedDate: selectedDate,
+                      checkIn: checkIn,
+                      clock: clock ?? DateTime.now,
+                    ),
                   Container(
                     decoration: BoxDecoration(
                       color: colors.surfaceContainerLow,
@@ -397,6 +413,71 @@ class IosWorkbench extends StatelessWidget {
             ),
           ),
         ],
+      ),
+    );
+  }
+}
+
+class _CheckoutEstimate extends StatefulWidget {
+  const _CheckoutEstimate({
+    required this.selectedDate,
+    required this.checkIn,
+    required this.clock,
+  });
+
+  final DateTime selectedDate;
+  final int checkIn;
+  final DateTime Function() clock;
+
+  @override
+  State<_CheckoutEstimate> createState() => _CheckoutEstimateState();
+}
+
+class _CheckoutEstimateState extends State<_CheckoutEstimate> {
+  Timer? _timer;
+
+  @override
+  void initState() {
+    super.initState();
+    _scheduleMinute();
+  }
+
+  void _scheduleMinute() {
+    final now = widget.clock();
+    if (!DateHelper.isSameDay(widget.selectedDate, now)) return;
+    _timer = Timer(
+      Duration(minutes: 1) -
+          Duration(seconds: now.second, milliseconds: now.millisecond),
+      () {
+        setState(() {});
+        _scheduleMinute();
+      },
+    );
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final now = widget.clock();
+    final minutes = now.hour * 60 + now.minute;
+    if (!DateHelper.isSameDay(widget.selectedDate, now) ||
+        minutes < widget.checkIn) {
+      return const SizedBox.shrink();
+    }
+    return Container(
+      margin: const EdgeInsets.only(bottom: 10),
+      decoration: BoxDecoration(
+        color: Theme.of(context).colorScheme.primaryContainer,
+        borderRadius: BorderRadius.circular(10),
+      ),
+      child: _Metric(
+        label: '如果现在下班 · 预计工时',
+        value: WorkTimeCalculator.calculateWorkHours(widget.checkIn, minutes),
       ),
     );
   }

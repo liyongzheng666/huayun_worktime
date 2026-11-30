@@ -620,7 +620,7 @@ class DailyHoursScreenState extends State<DailyHoursScreen>
                   onRefresh: () => _loadDailyData(fromPullRefresh: true),
                   child: IosWorkbench(
                     selectedDate: _selectedDate,
-                    today: _wrapUpNow,
+                    clock: widget.wrapUpClock,
                     hours: hours,
                     monthHours: _monthHours,
                     attendanceData: _attendanceData,

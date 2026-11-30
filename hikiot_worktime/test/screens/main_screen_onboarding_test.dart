@@ -10,6 +10,7 @@ import 'package:hikiot_worktime/screens/settings_screen.dart';
 import 'package:hikiot_worktime/screens/work_log_screen.dart';
 import 'package:hikiot_worktime/services/daily_attendance_repository.dart';
 import 'package:hikiot_worktime/services/hikiot_api_client.dart';
+import 'package:hikiot_worktime/services/monthly_report_balance_service.dart';
 import 'package:hikiot_worktime/services/platform_capabilities.dart';
 import 'package:hikiot_worktime/services/storage_service.dart';
 import 'package:hikiot_worktime/utils/date_helper.dart';
@@ -128,6 +129,10 @@ void main() {
         home: MainScreen(
           token: 'test-token',
           apiClient: api,
+          // 新手引导独立于月底自动核对，固定提醒服务的业务日期。
+          monthlyBalanceService: MonthlyReportBalanceService(
+            clock: () => DateTime(2026, 11, 10, 12),
+          ),
           dailyRepository: useInjectedDailyRepository ? attendance : null,
         ),
       ),

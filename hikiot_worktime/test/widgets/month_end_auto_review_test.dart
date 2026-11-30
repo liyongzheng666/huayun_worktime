@@ -36,12 +36,24 @@ class _Service extends MonthlyReportBalanceService {
       value;
 }
 
+class _ChangingStorage extends StorageService {
+  _ChangingStorage(this.afterSave);
+  final VoidCallback afterSave;
+
+  @override
+  Future<void> saveMonthReportReview(String month, String signature) async {
+    await super.saveMonthReportReview(month, signature);
+    afterSave();
+  }
+}
+
 void main() {
   late _Service service;
   late GlobalKey<MonthlyReportReminderState> key;
-  final storage = StorageService();
+  late StorageService storage;
   setUp(() async {
     SharedPreferences.setMockInitialValues({});
+    storage = StorageService();
     service = _Service();
     key = GlobalKey();
     await storage.saveTeamContext(teamNo: 'test', personNo: 'person');
@@ -95,6 +107,28 @@ void main() {
     expect(find.text('少填 0.20 小时'), findsOneWidget);
     await tester.tap(find.text('稍后核对'));
     await tester.pumpAndSettle();
+  });
+
+  testWidgets('核对收据保存期间后台同步变化，关闭后不连续弹窗', (tester) async {
+    final seen = service.value.reviewSignature;
+    storage = _ChangingStorage(() => service.value = _value(reported: 1000));
+    await open(tester);
+    await tester.tap(find.text('我已核对'));
+    await tester.pumpAndSettle();
+    expect(await storage.loadMonthReportReview('2026-10'), seen);
+    expect(find.text('本月填报差额核对'), findsNothing);
+  });
+
+  testWidgets('弹窗内刷新改变摘要后稍后核对，关闭后不重复弹窗', (tester) async {
+    service.value = _value(reason: '请同步');
+    await open(tester);
+    service.value = _value();
+    await tester.tap(find.text('刷新核对'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('稍后核对'));
+    await tester.pumpAndSettle();
+    expect(find.text('本月填报差额核对'), findsNothing);
+    expect(await storage.loadMonthReportReview('2026-10'), isNull);
   });
 
   testWidgets('月末之前不弹，启动准备完成后才允许自动弹窗', (tester) async {

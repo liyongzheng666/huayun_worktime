@@ -34,6 +34,8 @@ const _summary = TodayWrapUpSummary(
 Future<void> _pump(
   WidgetTester tester, {
   bool refreshing = false,
+  DateTime Function()? clock,
+  String? checkOut = '17:30',
   bool failed = false,
   bool attendanceFailed = false,
   TodayWrapUpSummary? summary = _summary,
@@ -64,12 +66,9 @@ Future<void> _pump(
         child: Scaffold(
           body: IosWorkbench(
             selectedDate: DateTime(2026, 9, 10),
-            today: DateTime(2026, 9, 10),
+            clock: clock ?? () => DateTime(2026, 9, 10),
             hours: 8.567,
-            attendanceData: const {
-              'checkInTime': '08:30',
-              'checkOutTime': '17:30',
-            },
+            attendanceData: {'checkInTime': '08:30', 'checkOutTime': checkOut},
             summary: summary,
             entry: const WorkLogEntry(
               date: '2026-09-10',
@@ -116,6 +115,22 @@ void main() {
   tearDown(() {
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(SystemChannels.platform, null);
+  });
+
+  testWidgets('现在下班按午休规则扣时，每分钟更新，历史日期及已下班时隐藏', (tester) async {
+    var now = DateTime(2026, 9, 10, 16, 30, 59);
+    await _pump(tester, clock: () => now, checkOut: null);
+    expect(find.text('如果现在下班 · 预计工时'), findsOneWidget);
+    expect(find.text('7.00'), findsOneWidget);
+    now = now.add(const Duration(seconds: 1));
+    await tester.pump(const Duration(seconds: 1));
+    expect(find.text('7.01'), findsOneWidget);
+    now = now.add(const Duration(days: 1));
+    await tester.pump(const Duration(minutes: 1));
+    expect(find.text('如果现在下班 · 预计工时'), findsNothing);
+    now = DateTime(2026, 9, 10, 18);
+    await _pump(tester, clock: () => now);
+    expect(find.text('如果现在下班 · 预计工时'), findsNothing);
   });
 
   testWidgets('真实日志和截断工时正确展示，未知月累计保持未知', (tester) async {

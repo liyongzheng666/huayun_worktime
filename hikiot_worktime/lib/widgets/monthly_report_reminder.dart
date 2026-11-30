@@ -201,6 +201,17 @@ class MonthlyReportReminderState extends State<MonthlyReportReminder>
         _reviewedInSession.add(handled);
       }
       await refresh();
+      // 收起弹窗时的重读可能撞上后台同步。新摘要保留在页面上，
+      // 下次回前台可再提醒，但不能在本次关闭动作里紧接着弹第二次。
+      final current = _snapshot;
+      if (mounted &&
+          current != null &&
+          current.reviewScope == snapshot.reviewScope &&
+          DateHelper.formatMonth(current.month) ==
+              DateHelper.formatMonth(snapshot.month) &&
+          (reviewed == null || current.reviewSignature != handled)) {
+        _deferredSignature = current.reviewSignature;
+      }
     } catch (_) {
       if (mounted) {
         _deferredSignature = signature;
