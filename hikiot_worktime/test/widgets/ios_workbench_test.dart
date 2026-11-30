@@ -35,6 +35,7 @@ Future<void> _pump(
   WidgetTester tester, {
   bool refreshing = false,
   DateTime Function()? clock,
+  String? checkIn = '08:30',
   String? checkOut = '17:30',
   bool failed = false,
   bool attendanceFailed = false,
@@ -68,7 +69,7 @@ Future<void> _pump(
             selectedDate: DateTime(2026, 9, 10),
             clock: clock ?? () => DateTime(2026, 9, 10),
             hours: 8.567,
-            attendanceData: {'checkInTime': '08:30', 'checkOutTime': checkOut},
+            attendanceData: {'checkInTime': checkIn, 'checkOutTime': checkOut},
             summary: summary,
             entry: const WorkLogEntry(
               date: '2026-09-10',
@@ -117,7 +118,7 @@ void main() {
         .setMockMethodCallHandler(SystemChannels.platform, null);
   });
 
-  testWidgets('现在下班按午休规则扣时，每分钟更新，历史日期及已下班时隐藏', (tester) async {
+  testWidgets('现在下班按午休规则扣时，每分钟更新，切到历史日期时隐藏', (tester) async {
     var now = DateTime(2026, 9, 10, 16, 30, 59);
     await _pump(tester, clock: () => now, checkOut: null);
     expect(find.text('如果现在下班 · 预计工时'), findsOneWidget);
@@ -128,9 +129,24 @@ void main() {
     now = now.add(const Duration(days: 1));
     await tester.pump(const Duration(minutes: 1));
     expect(find.text('如果现在下班 · 预计工时'), findsNothing);
-    now = DateTime(2026, 9, 10, 18);
-    await _pump(tester, clock: () => now);
-    expect(find.text('如果现在下班 · 预计工时'), findsNothing);
+  });
+
+  testWidgets('已有下班卡时，首屏仍可查看现在下班的预估和当天工时', (tester) async {
+    await _pump(tester, clock: () => DateTime(2026, 9, 10, 18));
+    expect(find.text('如果现在下班 · 预计工时').hitTestable(), findsOneWidget);
+    expect(find.text('8.50'), findsOneWidget);
+    expect(find.text('8.56'), findsOneWidget);
+  });
+
+  testWidgets('没有有效上班卡或考勤查询失败时，预估卡保留并说明原因', (tester) async {
+    DateTime clock() => DateTime(2026, 9, 10, 16, 30);
+    await _pump(tester, clock: clock, checkIn: null, checkOut: null);
+    expect(find.text('如果现在下班 · 预计工时'), findsOneWidget);
+    expect(find.text('查到上班打卡后可预估'), findsOneWidget);
+
+    await _pump(tester, clock: clock, attendanceFailed: true, checkOut: null);
+    expect(find.text('未能确认考勤，刷新后再试'), findsOneWidget);
+    expect(find.text('7.00'), findsNothing);
   });
 
   testWidgets('真实日志和截断工时正确展示，未知月累计保持未知', (tester) async {

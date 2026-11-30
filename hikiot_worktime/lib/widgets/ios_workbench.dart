@@ -55,12 +55,6 @@ class IosWorkbench extends StatelessWidget {
     final status = summary;
     final log = entry;
     final now = clock?.call() ?? DateTime.now();
-    final checkIn = WorkTimeCalculator.parseTimeToMinutes(
-      _time(attendanceData?['checkInTime']),
-    );
-    final checkOut = WorkTimeCalculator.parseTimeToMinutes(
-      _time(attendanceData?['checkOutTime']),
-    );
     final items = status == null
         ? const [
             TodayWrapUpItem(
@@ -180,13 +174,13 @@ class IosWorkbench extends StatelessWidget {
                     onSelectDate: onSelectDate,
                   ),
                   const SizedBox(height: 14),
-                  if (!attendanceFailed &&
-                      checkIn != null &&
-                      checkOut == null &&
-                      DateHelper.isSameDay(selectedDate, now))
+                  if (DateHelper.isSameDay(selectedDate, now))
                     _CheckoutEstimate(
                       selectedDate: selectedDate,
-                      checkIn: checkIn,
+                      checkIn: WorkTimeCalculator.parseTimeToMinutes(
+                        _time(attendanceData?['checkInTime']),
+                      ),
+                      attendanceFailed: attendanceFailed,
                       clock: clock ?? DateTime.now,
                     ),
                   Container(
@@ -422,11 +416,13 @@ class _CheckoutEstimate extends StatefulWidget {
   const _CheckoutEstimate({
     required this.selectedDate,
     required this.checkIn,
+    required this.attendanceFailed,
     required this.clock,
   });
 
   final DateTime selectedDate;
-  final int checkIn;
+  final int? checkIn;
+  final bool attendanceFailed;
   final DateTime Function() clock;
 
   @override
@@ -464,11 +460,17 @@ class _CheckoutEstimateState extends State<_CheckoutEstimate> {
   @override
   Widget build(BuildContext context) {
     final now = widget.clock();
-    final minutes = now.hour * 60 + now.minute;
-    if (!DateHelper.isSameDay(widget.selectedDate, now) ||
-        minutes < widget.checkIn) {
+    if (!DateHelper.isSameDay(widget.selectedDate, now)) {
       return const SizedBox.shrink();
     }
+    final minutes = now.hour * 60 + now.minute;
+    final checkIn = widget.checkIn;
+    final unavailableText = switch (checkIn) {
+      _ when widget.attendanceFailed => '未能确认考勤，刷新后再试',
+      null => '查到上班打卡后可预估',
+      int start when minutes < start => '到上班打卡时间后可预估',
+      _ => null,
+    };
     return Container(
       margin: const EdgeInsets.only(bottom: 10),
       decoration: BoxDecoration(
@@ -477,21 +479,26 @@ class _CheckoutEstimateState extends State<_CheckoutEstimate> {
       ),
       child: _Metric(
         label: '如果现在下班 · 预计工时',
-        value: WorkTimeCalculator.calculateWorkHours(widget.checkIn, minutes),
+        value: unavailableText == null && checkIn != null
+            ? WorkTimeCalculator.calculateWorkHours(checkIn, minutes)
+            : null,
+        unavailableText: unavailableText,
       ),
     );
   }
 }
 
 class _Metric extends StatelessWidget {
-  const _Metric({required this.label, this.value});
+  const _Metric({required this.label, this.value, this.unavailableText});
   final String label;
   final double? value;
+  final String? unavailableText;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final hours = value;
+    final message = unavailableText;
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
       child: Column(
@@ -504,32 +511,35 @@ class _Metric extends StatelessWidget {
             ),
           ),
           const SizedBox(height: 4),
-          FittedBox(
-            fit: BoxFit.scaleDown,
-            alignment: Alignment.centerLeft,
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.baseline,
-              textBaseline: TextBaseline.alphabetic,
-              children: [
-                Text(
-                  hours == null || !hours.isFinite
-                      ? '—'
-                      : WorkTimeCalculator.formatHours(hours),
-                  style: theme.textTheme.headlineSmall?.copyWith(
-                    fontSize: 28,
-                    fontWeight: FontWeight.w600,
+          if (message != null)
+            Text(message, style: theme.textTheme.bodySmall)
+          else
+            FittedBox(
+              fit: BoxFit.scaleDown,
+              alignment: Alignment.centerLeft,
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.baseline,
+                textBaseline: TextBaseline.alphabetic,
+                children: [
+                  Text(
+                    hours == null || !hours.isFinite
+                        ? '—'
+                        : WorkTimeCalculator.formatHours(hours),
+                    style: theme.textTheme.headlineSmall?.copyWith(
+                      fontSize: 28,
+                      fontWeight: FontWeight.w600,
+                    ),
                   ),
-                ),
-                const SizedBox(width: 5),
-                Text(
-                  '小时',
-                  style: theme.textTheme.labelSmall?.copyWith(
-                    color: theme.colorScheme.onSurfaceVariant,
+                  const SizedBox(width: 5),
+                  Text(
+                    '小时',
+                    style: theme.textTheme.labelSmall?.copyWith(
+                      color: theme.colorScheme.onSurfaceVariant,
+                    ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
-          ),
         ],
       ),
     );
