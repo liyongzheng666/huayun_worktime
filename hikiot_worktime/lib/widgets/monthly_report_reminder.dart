@@ -43,6 +43,8 @@ class MonthlyReportReminderState extends State<MonthlyReportReminder>
   bool _refreshRequested = false;
   bool _reviewing = false;
   bool _prompting = false;
+  bool _muting = false;
+  final Set<(String, String)> _mutedMonths = {};
   String? _deferredSignature;
   final Set<String> _reviewedInSession = {};
   late StorageService _reviewStorage;
@@ -68,6 +70,8 @@ class MonthlyReportReminderState extends State<MonthlyReportReminder>
     }
     if (oldWidget.reviewStorage != widget.reviewStorage) {
       _reviewStorage = widget.reviewStorage ?? StorageService();
+      _mutedMonths.clear();
+      unawaited(refresh());
     }
     if (!oldWidget.autoPromptEnabled && widget.autoPromptEnabled) {
       unawaited(refresh());
@@ -122,14 +126,57 @@ class MonthlyReportReminderState extends State<MonthlyReportReminder>
       final sequence = _refreshSequence;
       try {
         final snapshot = await _service.load(_service.now);
+        final month = DateHelper.formatMonth(snapshot.month);
+        final scope = snapshot.reviewScope;
+        final muted =
+            snapshot.isMonthEnd &&
+            scope != null &&
+            (_mutedMonths.contains((scope, month)) ||
+                await _reviewStorage.isMonthReportMuted(month, scope));
         if (!mounted) return;
         if (sequence != _refreshSequence) continue;
-        setState(() => _snapshot = snapshot);
+        setState(() {
+          if (muted) _mutedMonths.add((scope, month));
+          _snapshot = snapshot;
+        });
         unawaited(_maybePrompt());
       } catch (_) {
         // 正常未知状态由服务层明确返回；意外读取异常不阻塞主页面。
       }
     }
+  }
+
+  bool _isMuted(MonthlyReportSnapshot snapshot) => _mutedMonths.contains((
+    snapshot.reviewScope,
+    DateHelper.formatMonth(snapshot.month),
+  ));
+
+  Future<bool> _muteDifference(MonthlyReportSnapshot snapshot) async {
+    final scope = snapshot.reviewScope;
+    final month = DateHelper.formatMonth(snapshot.month);
+    if (_muting ||
+        scope == null ||
+        !snapshot.hasConfirmedDifference ||
+        month != DateHelper.formatMonth(_service.now)) {
+      return false;
+    }
+    setState(() => _muting = true);
+    try {
+      final saved = await _reviewStorage.muteMonthReport(month, scope);
+      if (saved && mounted) _mutedMonths.add((scope, month));
+      return saved;
+    } catch (_) {
+      return false;
+    } finally {
+      if (mounted) setState(() => _muting = false);
+    }
+  }
+
+  Future<void> _muteReminderCard(MonthlyReportSnapshot snapshot) async {
+    if (await _muteDifference(snapshot) || !mounted) return;
+    ScaffoldMessenger.maybeOf(
+      context,
+    )?.showSnackBar(const SnackBar(content: Text('未能保存提醒设置，请重试')));
   }
 
   /// 月末即使差额为零也弹出核对；仅缓存版本更新不会重复打扰已核对摘要。
@@ -139,7 +186,9 @@ class MonthlyReportReminderState extends State<MonthlyReportReminder>
         !widget.autoPromptEnabled ||
         _prompting ||
         _reviewing ||
+        _muting ||
         snapshot == null ||
+        _isMuted(snapshot) ||
         !snapshot.isMonthEnd ||
         ModalRoute.of(context)?.isCurrent != true) {
       return;
@@ -157,11 +206,16 @@ class MonthlyReportReminderState extends State<MonthlyReportReminder>
       );
       if (!mounted ||
           !widget.autoPromptEnabled ||
+          _muting ||
           ModalRoute.of(context)?.isCurrent != true) {
         return;
       }
       final latest = _snapshot;
-      if (latest == null || latest.reviewSignature != signature) return;
+      if (latest == null ||
+          _isMuted(latest) ||
+          latest.reviewSignature != signature) {
+        return;
+      }
       snapshot = latest;
       if (saved == signature) {
         _reviewedInSession.add(signature);
@@ -170,6 +224,7 @@ class MonthlyReportReminderState extends State<MonthlyReportReminder>
       final reviewed = await MonthEndReportReviewDialog.show(
         context: context,
         snapshot: snapshot,
+        onMuteDifference: snapshot.reviewScope == null ? null : _muteDifference,
         onRefresh: () async {
           final synchronize = widget.synchronizeMonth;
           if (synchronize != null) {
@@ -234,7 +289,7 @@ class MonthlyReportReminderState extends State<MonthlyReportReminder>
   }
 
   Future<void> _review() async {
-    if (_reviewing || _prompting) return;
+    if (_reviewing || _prompting || _muting) return;
     setState(() => _reviewing = true);
     try {
       // 点开时重新核对，避免用刚过期或已变化的提示打开旧建议。
@@ -242,7 +297,11 @@ class MonthlyReportReminderState extends State<MonthlyReportReminder>
       await refresh();
       if (!mounted || expectedSequence != _refreshSequence) return;
       final snapshot = _snapshot;
-      if (snapshot == null || !snapshot.showMonthEndReminder) return;
+      if (snapshot == null ||
+          _isMuted(snapshot) ||
+          !snapshot.showMonthEndReminder) {
+        return;
+      }
       final review = widget.onReview;
       if (review != null) {
         await review(snapshot);
@@ -291,6 +350,7 @@ class MonthlyReportReminderState extends State<MonthlyReportReminder>
     final snapshot = _snapshot;
     final visible =
         snapshot != null &&
+        !_isMuted(snapshot) &&
         snapshot.showMonthEndReminder &&
         snapshot.fingerprint != _dismissedFingerprint;
     return Column(
@@ -331,6 +391,16 @@ class MonthlyReportReminderState extends State<MonthlyReportReminder>
                             }),
                             child: const Text('本次关闭'),
                           ),
+                          if (snapshot.hasConfirmedDifference &&
+                              snapshot.reviewScope != null)
+                            TextButton(
+                              onPressed: _muting || _reviewing
+                                  ? null
+                                  : () => _muteReminderCard(snapshot),
+                              child: const Text(
+                                MonthEndReportReviewDialog.muteLabel,
+                              ),
+                            ),
                         ],
                       ),
                     ],

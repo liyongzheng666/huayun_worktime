@@ -130,6 +130,9 @@ class StorageKeys {
   static String monthReportReviewKey(String scope, String month) =>
       'month_report_review_${Uri.encodeComponent(scope)}_$month';
 
+  static String monthReportMutedKey(String scope, String month) =>
+      'month_report_muted_${Uri.encodeComponent(scope)}_$month';
+
   // ============ 引导相关 ============
   /// 新手引导完成标记
   static const String onboardingCompleted = 'onboarding_completed';

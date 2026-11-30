@@ -17,7 +17,7 @@ MonthlyReportSnapshot _value({
   lastWorkday: DateTime(2026, 10, 31),
   bossRevision: revision,
   fingerprint: 'proof-$revision',
-  reviewScope: 'scope',
+  reviewScope: '["test","person"]',
   unavailableReason: reason,
   plan: reason != null
       ? null
@@ -80,6 +80,7 @@ void main() {
     await open(tester);
     expect(find.text('本月填报差额核对'), findsOneWidget);
     expect(find.text('一致，差额 0.00 小时'), findsOneWidget);
+    expect(find.text('接受差额，本月不再提醒'), findsNothing);
     await tester.tap(find.text('我已核对'));
     await tester.pumpAndSettle();
     expect(
@@ -91,6 +92,40 @@ void main() {
     key = GlobalKey();
     await open(tester);
     expect(find.text('本月填报差额核对'), findsNothing);
+  });
+
+  testWidgets('卡片接受差额后，重启和当月差额变化都不再出现提醒', (tester) async {
+    service.value = _value(reported: 1019);
+    await open(tester, enabled: false);
+    expect(find.text('月底填报核对'), findsOneWidget);
+    await tester.tap(find.text('接受差额，本月不再提醒'));
+    await tester.pumpAndSettle();
+    expect(find.text('月底填报核对'), findsNothing);
+    expect(await storage.loadMonthReportReview('2026-10'), isNull);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    key = GlobalKey();
+    service.value = _value(reported: 999, revision: 2);
+    await open(tester);
+    expect(find.text('月底填报核对'), findsNothing);
+    expect(find.text('本月填报差额核对'), findsNothing);
+  });
+
+  testWidgets('自动弹窗也可以接受差额，回到前台时不再弹', (tester) async {
+    service.value = _value(reported: 1019);
+    await open(tester);
+    expect(find.text('本月填报差额核对'), findsOneWidget);
+    await tester.tap(
+      find.descendant(
+        of: find.byType(AlertDialog),
+        matching: find.text('接受差额，本月不再提醒'),
+      ),
+    );
+    await tester.pumpAndSettle();
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pumpAndSettle();
+    expect(find.text('本月填报差额核对'), findsNothing);
+    expect(find.text('月底填报核对'), findsNothing);
   });
 
   testWidgets('只是缓存证明版本变化不重弹，工时摘要变化会再弹', (tester) async {

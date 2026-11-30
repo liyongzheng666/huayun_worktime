@@ -956,6 +956,21 @@ class StorageService {
     }
   }
 
+  Future<bool> isMonthReportMuted(String month, String scope) async {
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.get(StorageKeys.monthReportMutedKey(scope, month)) == true;
+  }
+
+  /// 接受差额只记住提醒选择，核对收据与填报数据独立。
+  Future<bool> muteMonthReport(String month, String expectedScope) async {
+    final prefs = await SharedPreferences.getInstance();
+    if (await _monthReportScope() != expectedScope) return false;
+    return prefs.setBool(
+      StorageKeys.monthReportMutedKey(expectedScope, month),
+      true,
+    );
+  }
+
   Future<void> _queueBossWrite(Future<void> Function() write) {
     final future = (_bossWriteTail ?? Future<void>.value()).then(
       (_) => write(),

@@ -29,4 +29,22 @@ void main() {
       isEmpty,
     );
   });
+
+  test('本月免提醒按团队和人员隔离，不能用旧身份写入', () async {
+    const scope = '["team","one"]';
+    await storage.saveTeamContext(teamNo: 'team', personNo: 'one');
+    expect(await storage.muteMonthReport('2026-11', scope), isTrue);
+    expect(await storage.isMonthReportMuted('2026-11', scope), isTrue);
+    expect(await storage.isMonthReportMuted('2026-12', scope), isFalse);
+    expect(
+      await storage.isMonthReportMuted('2026-11', '["team","two"]'),
+      isFalse,
+    );
+    expect(
+      await storage.isMonthReportMuted('2026-11', '["other","one"]'),
+      isFalse,
+    );
+    await storage.saveTeamContext(teamNo: 'team', personNo: 'two');
+    expect(await storage.muteMonthReport('2026-12', scope), isFalse);
+  });
 }

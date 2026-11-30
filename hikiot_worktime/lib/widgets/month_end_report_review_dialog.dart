@@ -8,11 +8,14 @@ import '../utils/date_helper.dart';
 class MonthEndReportReviewDialog {
   MonthEndReportReviewDialog._();
 
+  static const muteLabel = '接受差额，本月不再提醒';
+
   static Future<MonthlyReportSnapshot?> show({
     required BuildContext context,
     required MonthlyReportSnapshot snapshot,
     Future<MonthlyReportSnapshot> Function()? onRefresh,
     Future<bool> Function(MonthlyReportSnapshot)? validate,
+    Future<bool> Function(MonthlyReportSnapshot)? onMuteDifference,
   }) => showDialog<MonthlyReportSnapshot>(
     context: context,
     barrierDismissible: false,
@@ -20,6 +23,7 @@ class MonthEndReportReviewDialog {
       snapshot: snapshot,
       onRefresh: onRefresh,
       validate: validate,
+      onMuteDifference: onMuteDifference,
     ),
   );
 }
@@ -29,11 +33,13 @@ class _MonthEndReportReview extends StatefulWidget {
     required this.snapshot,
     this.onRefresh,
     this.validate,
+    this.onMuteDifference,
   });
 
   final MonthlyReportSnapshot snapshot;
   final Future<MonthlyReportSnapshot> Function()? onRefresh;
   final Future<bool> Function(MonthlyReportSnapshot)? validate;
+  final Future<bool> Function(MonthlyReportSnapshot)? onMuteDifference;
 
   @override
   State<_MonthEndReportReview> createState() => _MonthEndReportReviewState();
@@ -44,6 +50,8 @@ class _MonthEndReportReviewState extends State<_MonthEndReportReview> {
   String? _unavailableMessage;
   bool _busy = false;
   bool _refreshing = false;
+  bool _savingMute = false;
+  bool _muteFailed = false;
   int _sequence = 0;
 
   bool get _ready => _snapshot.isReady && _unavailableMessage == null;
@@ -128,6 +136,35 @@ class _MonthEndReportReviewState extends State<_MonthEndReportReview> {
     }
   }
 
+  Future<void> _muteDifference() async {
+    final mute = widget.onMuteDifference;
+    if (_busy || mute == null || !_ready || !_snapshot.hasConfirmedDifference) {
+      return;
+    }
+    final sequence = ++_sequence;
+    setState(() {
+      _busy = true;
+      _savingMute = true;
+      _muteFailed = false;
+    });
+    var saved = false;
+    try {
+      saved = await mute(_snapshot);
+    } finally {
+      if (mounted && _active && sequence == _sequence) {
+        if (saved) {
+          Navigator.pop(context);
+        } else {
+          setState(() {
+            _busy = false;
+            _savingMute = false;
+            _muteFailed = true;
+          });
+        }
+      }
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final plan = _ready ? _snapshot.plan : null;
@@ -171,20 +208,37 @@ class _MonthEndReportReviewState extends State<_MonthEndReportReview> {
                 '请核对原始考勤与华天记录。此处只确认查看结果，工时调整仍在原填报流程中操作。',
                 style: Theme.of(context).textTheme.bodySmall,
               ),
+              if (_muteFailed)
+                Text(
+                  '未能保存提醒设置，请重试',
+                  style: TextStyle(color: Theme.of(context).colorScheme.error),
+                ),
             ],
           ),
         ),
       ),
       actions: [
-        TextButton(onPressed: _later, child: const Text('稍后核对')),
+        TextButton(
+          onPressed: _savingMute ? null : _later,
+          child: const Text('稍后核对'),
+        ),
         if (widget.onRefresh != null)
           TextButton(
             onPressed: _busy ? null : _refresh,
             child: Text(_refreshing ? '正在刷新…' : '刷新核对'),
           ),
+        if (widget.onMuteDifference != null &&
+            _ready &&
+            _snapshot.hasConfirmedDifference)
+          TextButton(
+            onPressed: _busy ? null : _muteDifference,
+            child: Text(
+              _savingMute ? '正在保存…' : MonthEndReportReviewDialog.muteLabel,
+            ),
+          ),
         FilledButton(
           onPressed: _busy || !_ready ? null : _reviewed,
-          child: Text(_busy && !_refreshing ? '正在核对…' : '我已核对'),
+          child: Text(_busy && !_refreshing && !_savingMute ? '正在核对…' : '我已核对'),
         ),
       ],
     );

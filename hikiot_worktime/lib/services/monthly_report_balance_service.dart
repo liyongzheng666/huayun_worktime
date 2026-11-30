@@ -40,6 +40,8 @@ class MonthlyReportSnapshot {
 
   bool get isReady => plan != null && unavailableReason == null;
 
+  bool get hasConfirmedDifference => isReady && plan!.remainingTotal != 0;
+
   bool get isMonthEnd =>
       !DateTime(asOf.year, asOf.month, asOf.day).isBefore(lastWorkday);
 
