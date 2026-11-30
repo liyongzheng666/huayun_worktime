@@ -659,6 +659,7 @@ class WorkLogSubmitService {
     required String actWork,
     required Map<String, String> constants,
     MonthlyReportSnapshot? monthlyBalance,
+    ({String scope, int authRevision})? expectedIdentity,
   }) async {
     try {
       // 月度建议只在用户采用且整月数据仍一致时使用；不影响原有单日手填流程。
@@ -683,6 +684,12 @@ class WorkLogSubmitService {
         auditor: constants['auditor'] ?? '',
       );
 
+      if (!await _matchesIdentity(expectedIdentity)) {
+        return const WorkLogSubmitResult(
+          status: WorkLogSubmitStatus.deferred,
+          message: '账号已变化，请重新核对后填报',
+        );
+      }
       final raw = await runScript(
         WorkLogSubmitScript.build(
           workLogData: workLogData,
@@ -694,7 +701,7 @@ class WorkLogSubmitService {
       final result = parseSubmitResult(raw);
       if (result.status == WorkLogSubmitStatus.submitted) {
         final objectId = result.objectId;
-        if (objectId != null) {
+        if (objectId != null && await _matchesIdentity(expectedIdentity)) {
           try {
             await _storage.saveWorkLogObjectId(entry.date, objectId);
           } catch (_) {
@@ -707,6 +714,7 @@ class WorkLogSubmitService {
         await refreshReportedHoursAfterSave(
           entry.date,
           confirmedHours: result.existingHours,
+          expectedIdentity: expectedIdentity,
         );
       }
       return result;
@@ -728,13 +736,24 @@ class WorkLogSubmitService {
   Future<void> refreshReportedHoursAfterSave(
     String date, {
     double? confirmedHours,
+    ({String scope, int authRevision})? expectedIdentity,
   }) async {
     try {
-      await _storage.markBossHoursDateChanged(date);
+      if (!await _matchesIdentity(expectedIdentity)) return;
+      await _storage.markBossHoursDateChanged(
+        date,
+        expectedScope: expectedIdentity?.scope,
+        expectedAuthRevision: expectedIdentity?.authRevision,
+      );
       if (confirmedHours != null &&
           confirmedHours.isFinite &&
           confirmedHours > 0) {
-        await _storage.saveBossHoursForDate(date, confirmedHours);
+        await _storage.saveBossHoursForDate(
+          date,
+          confirmedHours,
+          expectedScope: expectedIdentity?.scope,
+          expectedAuthRevision: expectedIdentity?.authRevision,
+        );
       }
       final revision = StorageService.bossHoursRevision;
       final hours = await queryExistingHours(date);
@@ -744,11 +763,20 @@ class WorkLogSubmitService {
         date,
         hours,
         expectedRevision: revision,
+        expectedScope: expectedIdentity?.scope,
+        expectedAuthRevision: expectedIdentity?.authRevision,
       );
     } catch (_) {
       // 页面稍后仍可刷新；不要把查询失败包装成提交失败而诱导重复提交。
     }
   }
+
+  Future<bool> _matchesIdentity(
+    ({String scope, int authRevision})? expected,
+  ) async =>
+      expected == null ||
+      (await _storage.loadBossCredentialScope() == expected.scope &&
+          await _storage.loadAuthRevision() == expected.authRevision);
 
   /// 把网页脚本的返回值归一成调用方可直接处理的状态。
   static WorkLogSubmitResult parseSubmitResult(String? raw) {

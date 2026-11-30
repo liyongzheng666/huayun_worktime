@@ -21,6 +21,8 @@ class MonthlyReportSnapshot {
     this.plan,
     this.unavailableReason,
     this.reviewScope,
+    this.completedThrough,
+    this.reportedByDate = const {},
   });
 
   final DateTime month;
@@ -30,6 +32,8 @@ class MonthlyReportSnapshot {
   final String? unavailableReason;
   final int bossRevision;
   final String? reviewScope;
+  final DateTime? completedThrough;
+  final Map<String, int> reportedByDate;
 
   /// 仅包含日期、工时和核对状态，不含账号凭据。
   final String fingerprint;
@@ -98,12 +102,30 @@ class MonthlyReportBalanceService {
         () => _load(month, now: now),
       );
 
-  Future<MonthlyReportSnapshot> _load(DateTime month, {DateTime? now}) async {
+  /// 给历史补填生成截止日期明确的快照，仍按此刻校验华天确认证明。
+  Future<MonthlyReportSnapshot> loadCompleted(
+    DateTime month, {
+    required DateTime through,
+  }) => PerfFrameProbe.measure(
+    'monthly_balance.load',
+    () => _load(month, completedThrough: through),
+  );
+
+  Future<MonthlyReportSnapshot> _load(
+    DateTime month, {
+    DateTime? now,
+    DateTime? completedThrough,
+  }) async {
     final normalizedMonth = DateTime(month.year, month.month);
     final moment = now ?? _clock();
     final today = DateHelper.getWorkDate(now: moment);
     final monthKey = DateHelper.formatMonth(normalizedMonth);
     final monthEnd = DateTime(month.year, month.month + 1, 0);
+    final cutoff = completedThrough == null
+        ? today
+        : DateHelper.getWorkDate(now: completedThrough);
+    final completed = cutoff.isBefore(today) ? cutoff : today;
+    final end = completed.isBefore(monthEnd) ? completed : monthEnd;
     final revision = StorageService.bossHoursRevision;
     var lastWorkday = monthEnd;
     String? team;
@@ -117,6 +139,7 @@ class MonthlyReportBalanceService {
       fingerprint: jsonEncode([team, monthKey, reason, revision]),
       unavailableReason: reason,
       reviewScope: team == null ? null : jsonEncode([team, person]),
+      completedThrough: completedThrough,
     );
 
     try {
@@ -178,7 +201,7 @@ class MonthlyReportBalanceService {
       // 全月没有工作日时仍在月末核对，避免已填的异常工时永远没有入口。
       lastWorkday = foundLastWorkday ?? monthEnd;
 
-      if (normalizedMonth.isAfter(today)) {
+      if (normalizedMonth.isAfter(end)) {
         return unavailable('未来月份尚无完整实际工时，暂不能生成建议');
       }
       if (team == null || team.isEmpty || cached == null) {
@@ -210,7 +233,6 @@ class MonthlyReportBalanceService {
         return unavailable('华天已填报日期异常，请重新同步本月工时');
       }
       final objectIds = await _storage.loadWorkLogObjectIds();
-      final end = today.isBefore(monthEnd) ? today : monthEnd;
       final actual = <String, int>{};
       final reported = <String, int>{};
       for (var day = 1; day <= monthEnd.day; day++) {
@@ -224,7 +246,9 @@ class MonthlyReportBalanceService {
           return unavailable('$key 的华天已填工时异常，请重新同步');
         }
         if (date.isAfter(end)) {
-          if (reportedValue > 0 || objectIds.containsKey(key)) {
+          // 批量补填只均衡已结束的日期。当天考勤和已填额度留在今日。
+          if (date.isAfter(today) &&
+              (reportedValue > 0 || objectIds.containsKey(key))) {
             return unavailable('$key 已有填报，但实际工时尚未完成，暂不能平衡');
           }
           continue;
@@ -284,6 +308,8 @@ class MonthlyReportBalanceService {
         lastWorkday: lastWorkday,
         plan: plan,
         reviewScope: jsonEncode([team, person]),
+        completedThrough: completedThrough,
+        reportedByDate: Map.unmodifiable(reported),
         bossRevision: revision,
         fingerprint: jsonEncode([
           team,
@@ -304,7 +330,10 @@ class MonthlyReportBalanceService {
   /// 采用前重新读取，跨日、工时变化、确认过期都要求重新核对。
   Future<bool> isCurrent(MonthlyReportSnapshot snapshot) async {
     if (!snapshot.isReady) return false;
-    final current = await load(snapshot.month);
+    final cutoff = snapshot.completedThrough;
+    final current = cutoff == null
+        ? await load(snapshot.month)
+        : await loadCompleted(snapshot.month, through: cutoff);
     return current.isReady && current.fingerprint == snapshot.fingerprint;
   }
 

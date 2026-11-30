@@ -523,6 +523,17 @@ class StorageService {
     }
   }
 
+  /// 只枚举指定团队已经保存的考勤月份。
+  Future<Set<String>> loadCachedAttendanceMonths(String teamNo) async {
+    final prefs = await SharedPreferences.getInstance();
+    final prefix = StorageKeys.monthlyDataKey(teamNo, '');
+    return {
+      for (final key in prefs.getKeys())
+        if (key.startsWith(prefix) && key.length == prefix.length + 7)
+          key.substring(prefix.length),
+    };
+  }
+
   Future<void> saveHolidayPlan(int year, Map<String, String> plan) async {
     final prefs = await SharedPreferences.getInstance();
     final allPlans = await loadAllHolidayPlans();
@@ -963,9 +974,18 @@ class StorageService {
   }
 
   /// 服务端日志已变化，但尚未取得当日合计；仅阻止旧请求回写，不伪造工时。
-  Future<void> markBossHoursDateChanged(String date) {
+  Future<void> markBossHoursDateChanged(
+    String date, {
+    String? expectedScope,
+    int? expectedAuthRevision,
+  }) {
     if (DateTime.tryParse(date) == null) return Future<void>.value();
     return _queueBossWrite(() async {
+      if ((expectedScope != null || expectedAuthRevision != null) &&
+          await _bossWriteIdentity(expectedScope, expectedAuthRevision) ==
+              null) {
+        return;
+      }
       _bossDayRevisions[date] = ++_bossHoursRevision;
       final prefs = await SharedPreferences.getInstance();
       final wasConfirmed = await hasBossHoursForDate(date);

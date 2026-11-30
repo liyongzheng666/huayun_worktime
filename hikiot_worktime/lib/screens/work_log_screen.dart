@@ -24,6 +24,8 @@ import '../services/boss_login_coordinator.dart';
 import '../services/boss_hours_auto_refresh_service.dart';
 import '../services/work_log_submit_service.dart';
 import '../services/monthly_report_balance_service.dart';
+import '../services/weekly_report_plan_service.dart';
+import '../services/weekly_report_submit_service.dart';
 import '../models/today_wrap_up.dart';
 import '../widgets/boss_constants_dialog.dart';
 import '../widgets/work_log_auditor_picker_dialog.dart';
@@ -32,6 +34,7 @@ import '../widgets/work_log_confirm_dialog.dart';
 import '../widgets/work_log_edit_dialog.dart';
 import '../widgets/monthly_report_balance_dialog.dart';
 import '../widgets/week_strip.dart';
+import '../widgets/weekly_report_dialog.dart';
 import 'work_report_webview_screen.dart';
 
 /// 工作日志填报页
@@ -362,6 +365,283 @@ class WorkLogScreenState extends State<WorkLogScreen> {
 
   /// 提交互斥锁。BOSS 不做幂等校验，重复提交会静默产生重复日志。
   bool _submitting = false;
+  String? _weeklyProgress;
+
+  Future<void> _submitWeek() async {
+    if (_loading || _submitting || _editingSubmitted || _balanceLoading) return;
+    setState(() {
+      _submitting = true;
+      _weeklyProgress = '正在核对历史日报…';
+    });
+    final storage = StorageService();
+    final balance =
+        widget.monthlyBalanceService ?? MonthlyReportBalanceService();
+    final planner = WeeklyReportPlanService(
+      storage: storage,
+      repository: _repository,
+      balanceService: balance,
+    );
+    try {
+      var needsLogin = false;
+      Future<void> refreshMonth(DateTime month) async {
+        if (!mounted || !widget.isActive) return;
+        final result = await _bossAutoRefresh.refreshIfStale(month);
+        needsLogin =
+            needsLogin || result.failureReason == BossSessionStatus.noSession;
+      }
+
+      final authRevision = await storage.loadAuthRevision();
+      var plan = await planner.load(refreshMonth: refreshMonth);
+      if (!mounted || !widget.isActive) return;
+      if (plan.earlierDate == null && needsLogin) {
+        if (!await _promptBossLogin() || !mounted || !widget.isActive) return;
+        plan = await planner.load(
+          refreshMonth: (month) async {
+            if (mounted && widget.isActive) {
+              await _bossAutoRefresh.refreshIfStale(month, force: true);
+            }
+          },
+        );
+      }
+      if (!mounted || !widget.isActive) return;
+      if (plan.earlierDate case final earlier?) {
+        await _showEarlierUnreported(earlier);
+        return;
+      }
+      if (plan.blockedReason case final reason?) {
+        await WeeklyReportDialog.notice(context, reason);
+        return;
+      }
+      if (plan.rows.isEmpty) {
+        _showMessage('最近一周没有待填日报');
+        return;
+      }
+      final scope = plan.scope;
+      if (scope == null || await storage.loadAuthRevision() != authRevision) {
+        _showMessage('当前账号尚未确认，请重新进入日志后重试');
+        return;
+      }
+      if (!mounted || !widget.isActive) return;
+      setState(() => _weeklyProgress = '正在核对项目和审核人…');
+      final constants = await _prepareWeeklyConstants(plan, scope);
+      if (constants == null || !mounted || !widget.isActive) return;
+      if (!await WeeklyReportDialog.confirm(
+            context: context,
+            plan: plan,
+            constantsByProject: constants,
+          ) ||
+          !mounted ||
+          !widget.isActive) {
+        return;
+      }
+      setState(() => _weeklyProgress = '正在逐日填报…');
+      final completed = await WeeklyReportDialog.runWithProgress(
+        context,
+        () => _submitConfirmedWeek(
+          planner,
+          plan,
+          constants,
+          (scope: scope, authRevision: authRevision),
+          storage,
+          balance,
+        ),
+      );
+      if (completed == null || !mounted || !widget.isActive) return;
+      await _reload(queryBoss: false);
+      if (!mounted || !widget.isActive) return;
+      await WeeklyReportDialog.showResult(context, completed);
+    } catch (_) {
+      _showMessage('周日报流程中断，请刷新华天工时后核对填报结果');
+    } finally {
+      _submitting = false;
+      _weeklyProgress = null;
+      if (mounted) setState(() {});
+    }
+  }
+
+  Future<void> _showEarlierUnreported(DateTime earlier) async {
+    final go = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('请先补填更早的日报'),
+        content: Text(
+          '${DateHelper.formatDate(earlier)} 还有待填工时。'
+          '请先补齐这周的漏报，再填最近一周。',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('稍后'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('去补填'),
+          ),
+        ],
+      ),
+    );
+    if (go == true && mounted) await _selectDate(earlier);
+  }
+
+  Future<Map<String, Map<String, String>>?> _prepareWeeklyConstants(
+    WeeklyReportPlan plan,
+    String scope,
+  ) async {
+    final projects = plan.rows.map((row) => row.entry.projectName).toSet();
+    final resolved = await BossSessionRunner.run((controller) async {
+      final service = WorkLogSubmitService(controller);
+      return {
+        for (final project in projects)
+          project: await service.resolveConstants(project),
+      };
+    }, expectedScope: scope);
+    if (!mounted || !widget.isActive) return null;
+    final resolutions = resolved.value;
+    if (!resolved.isOk || resolutions == null) {
+      _showMessage('未能连接华天，请检查登录后重试');
+      return null;
+    }
+
+    final result = <String, Map<String, String>>{};
+    for (final MapEntry(key: project, value: resolution)
+        in resolutions.entries) {
+      if (!resolution.hasConstants && !resolution.needsProjectPick) {
+        await WeeklyReportDialog.notice(
+          context,
+          '$project · ${resolution.reason ?? '请先确认项目提交配置'}',
+        );
+        return null;
+      }
+      var constants = resolution.constants ?? const <String, String>{};
+      var auditors = resolution.auditors;
+      if (resolution.needsProjectPick) {
+        final picked = await WorkLogProjectPickerDialog.show(
+          context: context,
+          csvProjectName: project,
+          constants: constants,
+          projects: resolution.projects,
+        );
+        if (!mounted || !widget.isActive || !picked.confirmed) return null;
+        if (picked.project case final selected?) {
+          constants = WorkLogSubmitService.constantsForProject(
+            constants,
+            selected,
+          );
+        }
+        auditors = await _ensureAuditors(
+          const [],
+          projectId: constants['projectId'] ?? '',
+          expectedScope: scope,
+        );
+        if (!mounted || !widget.isActive) return null;
+        // 重新选定项目后，用该项目的审核人候选供用户确认。
+        constants = {...constants, 'auditor': '', 'auditorName': ''};
+      }
+      if ((constants['auditor'] ?? '').isEmpty) {
+        final picked = await WorkLogAuditorPickerDialog.pick(
+          context: context,
+          constants: constants,
+          auditors: auditors,
+        );
+        if (!mounted || !widget.isActive || picked == null) return null;
+        constants = picked;
+      }
+      if ((constants['projectId'] ?? '').isEmpty) {
+        _showMessage('请先在提交配置中确认 $project 的项目');
+        return null;
+      }
+      result[project] = constants;
+    }
+    return result;
+  }
+
+  Future<WeeklyReportSubmitOutcome?> _submitConfirmedWeek(
+    WeeklyReportPlanService planner,
+    WeeklyReportPlan approved,
+    Map<String, Map<String, String>> constants,
+    ({String scope, int authRevision}) identity,
+    StorageService storage,
+    MonthlyReportBalanceService balance,
+  ) async {
+    final approvedByDate = {
+      for (final row in approved.rows) row.entry.date: row,
+    };
+    WeeklyReportSubmitOutcome? outcome;
+    final result = await BossSessionRunner.run((controller) async {
+      final service = WorkLogSubmitService(
+        controller,
+        storage: storage,
+        monthlyBalanceService: balance,
+      );
+      late WeeklyReportPlan current;
+      outcome = await WeeklyReportSubmitService.submit(
+        rows: approved.rows,
+        constantsByProject: constants,
+        canSubmit: (completedDates) async {
+          if (!mounted ||
+              !widget.isActive ||
+              await storage.loadAuthRevision() != identity.authRevision) {
+            return false;
+          }
+          current = await planner.load();
+          if (!mounted ||
+              !widget.isActive ||
+              current.scope != identity.scope ||
+              current.start != approved.start ||
+              current.blockedReason != null ||
+              current.earlierDate != null ||
+              current.rows.length !=
+                  approved.rows.length - completedDates.length) {
+            return false;
+          }
+          return completedDates.every((date) {
+                final month = current.snapshotsByMonth[date.substring(0, 7)];
+                return month?.reportedByDate[date] ==
+                    approvedByDate[date]?.suggested;
+              }) &&
+              current.rows.every((row) {
+                final original = approvedByDate[row.entry.date];
+                return original != null &&
+                    !completedDates.contains(row.entry.date) &&
+                    row.actual == original.actual &&
+                    row.suggested == original.suggested &&
+                    jsonEncode(row.entry.toJson()) ==
+                        jsonEncode(original.entry.toJson());
+              });
+        },
+        submitRow: (entry, actWork, config) async {
+          final result = await service.submit(
+            entry: entry,
+            actWork: actWork,
+            constants: config,
+            monthlyBalance:
+                current.snapshotsByMonth[entry.date.substring(0, 7)]!,
+            expectedIdentity: identity,
+          );
+          if (result.status == WorkLogSubmitStatus.deferred) {
+            await storage.markBossHoursDateChanged(
+              entry.date,
+              expectedScope: identity.scope,
+              expectedAuthRevision: identity.authRevision,
+            );
+          }
+          return result;
+        },
+      );
+      return outcome;
+    }, expectedScope: identity.scope);
+    if (!mounted) return null;
+    final completed = outcome;
+    if (completed == null) {
+      _showMessage(
+        result.status == BossSessionStatus.noSession
+            ? '华天登录已失效，请重新登录后核对'
+            : '未能启动周日报填报，请稍后重试',
+      );
+      return null;
+    }
+    return completed;
+  }
 
   /// 就地提交当天日志，**不跳转网页**。
   ///
@@ -758,6 +1038,7 @@ class WorkLogScreenState extends State<WorkLogScreen> {
   Future<List<BossAuditor>> _ensureAuditors(
     List<BossAuditor> auditors, {
     required String projectId,
+    String? expectedScope,
   }) async {
     if (auditors.isNotEmpty) return auditors;
 
@@ -765,6 +1046,7 @@ class WorkLogScreenState extends State<WorkLogScreen> {
     final result = await BossSessionRunner.run<List<BossAuditor>>(
       (controller) =>
           WorkLogSubmitService(controller).lookupAuditors(projectId: projectId),
+      expectedScope: expectedScope,
     );
     return result.value ?? const [];
   }
@@ -828,7 +1110,7 @@ class WorkLogScreenState extends State<WorkLogScreen> {
           IconButton(
             icon: const Icon(Icons.manage_accounts_outlined),
             tooltip: 'BOSS 登录与密码记忆',
-            onPressed: _loginBossFromConfig,
+            onPressed: _weeklyProgress == null ? _loginBossFromConfig : null,
           ),
           IconButton(
             icon: const Icon(Icons.balance),
@@ -838,12 +1120,12 @@ class WorkLogScreenState extends State<WorkLogScreen> {
           IconButton(
             icon: const Icon(Icons.tune),
             tooltip: 'BOSS 提交配置',
-            onPressed: _editBossConstants,
+            onPressed: _weeklyProgress == null ? _editBossConstants : null,
           ),
           IconButton(
             icon: const Icon(Icons.file_upload_outlined),
             tooltip: '导入 CSV',
-            onPressed: _importCsv,
+            onPressed: _weeklyProgress == null ? _importCsv : null,
           ),
         ],
       ),
@@ -930,7 +1212,7 @@ class WorkLogScreenState extends State<WorkLogScreen> {
               children: [
                 // 次要操作：只想看看网页、不提交时用
                 OutlinedButton(
-                  onPressed: _openReportSystem,
+                  onPressed: _weeklyProgress == null ? _openReportSystem : null,
                   style: OutlinedButton.styleFrom(
                     minimumSize: const Size(52, 52),
                     padding: EdgeInsets.zero,
@@ -965,7 +1247,7 @@ class WorkLogScreenState extends State<WorkLogScreen> {
                         fontWeight: FontWeight.bold,
                       ),
                     ),
-                    icon: busy
+                    icon: busy && _weeklyProgress == null
                         ? const SizedBox(
                             width: 18,
                             height: 18,
@@ -979,7 +1261,7 @@ class WorkLogScreenState extends State<WorkLogScreen> {
                                 : Icons.rocket_launch,
                           ),
                     label: Text(
-                      _submitting
+                      _submitting && _weeklyProgress == null
                           ? '提交中…'
                           : _editingSubmitted
                           ? '保存修改中…'
@@ -994,6 +1276,14 @@ class WorkLogScreenState extends State<WorkLogScreen> {
                   ),
                 ),
               ],
+            ),
+            SizedBox(
+              width: double.infinity,
+              child: OutlinedButton.icon(
+                onPressed: busy || _balanceLoading ? null : _submitWeek,
+                icon: const Icon(Icons.date_range_outlined),
+                label: Text(_weeklyProgress ?? '一键填报近一周日报'),
+              ),
             ),
           ],
         ),
