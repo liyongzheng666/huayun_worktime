@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hikiot_worktime/core/error/exceptions.dart';
@@ -11,6 +13,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 class _StartupApi extends HikiotApiClient {
   Object? accountError;
   Object? monthError;
+  Completer<Map<String, dynamic>?>? pendingMonth;
   String? personNo = 'person-1';
   int monthCalls = 0;
   int dailyCalls = 0;
@@ -35,6 +38,8 @@ class _StartupApi extends HikiotApiClient {
     String personNo,
   ) async {
     monthCalls++;
+    final pending = pendingMonth;
+    if (pending != null) return pending.future;
     if (monthError != null) throw monthError!;
     return {'dailyRecords': <dynamic>[]};
   }
@@ -87,7 +92,7 @@ void main() {
     final month = DateHelper.formatMonth(now);
     await storage.saveSelectedTeam('team-1');
     await storage.saveMonthlyData('team-1', month, {
-      DateHelper.formatDate(now): {'type': '工作日', 'hours': 8.0},
+      DateHelper.formatDate(now): {'type': '工作日', 'hours': 8},
     });
     await storage.saveMonthlyHoursCalculationVersion('team-1', month);
     await open(tester);
@@ -182,6 +187,27 @@ void main() {
     expect(key.currentState!.isUserContextReady, isTrue);
     expect(find.text('重试'), findsNothing);
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('新请求成功后旧请求的过期响应不能撤销当前月就绪状态', (tester) async {
+    await open(tester);
+    final initialize = key.currentState!.initializeUserContext();
+    await tester.pumpAndSettle();
+    await initialize;
+    final pending = api.pendingMonth = Completer<Map<String, dynamic>?>();
+    final oldRefresh = key.currentState!.refreshStartupMonth();
+    await tester.pump();
+    expect(api.monthCalls, 1);
+    api.pendingMonth = null;
+    final newRefresh = key.currentState!.refreshStartupMonth();
+    await tester.pumpAndSettle();
+    await newRefresh;
+    expect(api.monthCalls, 2);
+    pending.completeError(const TokenExpiredException('旧请求失效'));
+    await tester.pumpAndSettle();
+    await oldRefresh;
+    expect(key.currentState!.isUserContextReady, isTrue);
+    expect(find.text('重新登录'), findsNothing);
   });
 
   testWidgets('月度接口发现过期也会撤销启动就绪状态', (tester) async {

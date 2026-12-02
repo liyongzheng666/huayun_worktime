@@ -26,6 +26,8 @@ Map<String, dynamic> saveEvent({
     'para': {
       'ServiceUri': WorkLogSubmitScript.saveServiceUri,
       'Password': 'test-secret',
+      'LoginID': 'session',
+      'UserID': 'person',
     },
     'content': jsonEncode({
       'para': {
@@ -44,7 +46,10 @@ Map<String, dynamic> saveEvent({
 };
 
 void main() {
-  final capture = WorkLogSavedCapture.build(captureStoreName: '__store');
+  final capture = WorkLogSavedCapture.build(
+    captureStoreName: '__store',
+    expectedUserId: 'person',
+  );
 
   test('实际执行识别同源iframe内的新建/编辑成功，只返回日期与记录ID', () async {
     final window = {
@@ -61,6 +66,7 @@ void main() {
     };
     final result = await evaluate('''
       const window = ${jsonEncode(window)};
+      window.HoteamUI = {Security:{LoginPara:{UserID:'person',LoginID:'session'}}};
       console.log(eval(${jsonEncode(capture)}));
     ''');
     expect(result, [
@@ -80,16 +86,32 @@ void main() {
       saveEvent(editId: 'WORKLOG_other'),
     ];
     final result = await evaluate('''
-      const window = {__store: ${jsonEncode(entries)}, frames: []};
+      const window = {__store: ${jsonEncode(entries)}, frames: [],HoteamUI:{Security:{LoginPara:{UserID:'person',LoginID:'session'}}}};
       const result = eval(${jsonEncode(capture)});
       console.log(result);
     ''');
     expect(result, isEmpty);
   });
 
+  test('同页残留的其他账号或过期会话保存均不产生回读事件', () async {
+    final stale = saveEvent(date: '20260910');
+    final data = jsonDecode(stale['body'] as String);
+    data['para']['LoginID'] = 'old';
+    stale['body'] = jsonEncode(data);
+    final result = await evaluate('''
+      const window = {__store:${jsonEncode([stale, saveEvent()])},frames:[],
+        HoteamUI:{Security:{LoginPara:{UserID:'person',LoginID:'session'}}}};
+      console.log(eval(${jsonEncode(capture)}));
+    ''');
+    expect(result, [
+      {'date': '2026-09-09', 'objectId': 'WORKLOG_web'},
+    ]);
+  });
+
   test('增量消费同一事件一次，同一ID后续再次编辑仍会产生新事件', () async {
     final result = await evaluate('''
       const window = {__store: [${jsonEncode(saveEvent())}], frames: []};
+      window.HoteamUI = {Security:{LoginPara:{UserID:'person',LoginID:'session'}}};
       const first = JSON.parse(eval(${jsonEncode(capture)}));
       const second = JSON.parse(eval(${jsonEncode(capture)}));
       window.__store.push(${jsonEncode(saveEvent(date: '20260910', editId: 'WORKLOG_web'))});
@@ -110,7 +132,8 @@ void main() {
       captureStoreName: '__store',
     );
     final result = await evaluate('''
-      const window = {__store: [{body: JSON.stringify({para: {UserID: 'test'}})}], frames: []};
+      const para = {UserID:'test', LoginID:'test'};
+      const window = {HoteamUI:{Security:{LoginPara:para}}, __store:[{body:JSON.stringify({para})}], frames:[]};
       let saves = 0;
       class XMLHttpRequest {
         open() {}

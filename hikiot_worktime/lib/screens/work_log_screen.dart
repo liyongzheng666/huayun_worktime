@@ -172,25 +172,22 @@ class WorkLogScreenState extends State<WorkLogScreen> {
     final key = DateHelper.formatDate(date);
     try {
       final storage = StorageService();
-      final snapshot = await storage.loadBossMonthSnapshot(
+      final display = await storage.loadBossMonthDisplay(
         DateHelper.formatMonth(date),
       );
-      final recordId = await storage.loadWorkLogObjectId(key);
       if (!mounted ||
+          !display.consistent ||
           seq != _bossReadSeq ||
           !DateHelper.isSameDay(date, _selectedDate)) {
         return;
       }
       setState(() {
-        _reportedHours = snapshot.knownDates.contains(key)
-            ? snapshot.hours[key] ?? 0
-            : snapshot.hours[key];
-        _reportedConfirmed =
-            snapshot.isValid &&
-            snapshot.consistent &&
-            snapshot.revision == StorageService.bossHoursRevision &&
-            snapshot.confirmedDates.contains(key);
-        _reportedRecordKnown = recordId != null;
+        _reportedHours = display.hours[key];
+        _reportedConfirmed = display.confirmed.contains(key);
+        final id = display.records[key];
+        _reportedRecordKnown = id != null;
+        if (_submittedObjectId != id) _submittedRecord = null;
+        _submittedObjectId = id;
       });
     } catch (_) {
       if (mounted &&
@@ -263,54 +260,57 @@ class WorkLogScreenState extends State<WorkLogScreen> {
       _submittedRecord = null;
     }
 
-    // 第一阶段：只读本地缓存（CSV + 月度已缓存工时），0 网络延迟立即渲染界面。
-    final local = await _repository.loadLocalSnapshot(date);
-    final (sourceName, importedAt) = await _repository.loadMeta();
-    final constants = await StorageService().loadBossConstants();
-    final submittedObjectId = await StorageService().loadWorkLogObjectId(
-      DateHelper.formatDate(date),
-    );
+    try {
+      // 第一阶段：只读本地缓存（CSV + 月度已缓存工时），0 网络延迟立即渲染界面。
+      final local = await _repository.loadLocalSnapshot(date);
+      final (sourceName, importedAt) = await _repository.loadMeta();
+      final constants = await StorageService().loadBossConstants();
+      // 已经有更新的一次加载在跑，本次结果作废
+      if (!mounted || seq != _loadSeq) return;
 
-    // 已经有更新的一次加载在跑，本次结果作废
-    if (!mounted || seq != _loadSeq) return;
+      // CSV 可能刚被导入、日志可能刚提交，周条上的状态点要跟着更新
+      _weekStripKey.currentState?.refresh();
+      setState(() {
+        _draft = local.draft;
+        _sourceName = sourceName;
+        _importedAt = importedAt;
+        _totalCount = local.totalCount;
+        _bossConfigured = constants['projectId']?.isNotEmpty == true;
+        _loading = false;
+      });
+      unawaited(_readReportedHours());
+      if (queryBoss) {
+        unawaited(refreshBossHoursSilently(date: date, force: forceBoss));
+      }
 
-    // CSV 可能刚被导入、日志可能刚提交，周条上的状态点要跟着更新
-    _weekStripKey.currentState?.refresh();
-    setState(() {
-      _draft = local.draft;
-      _sourceName = sourceName;
-      _importedAt = importedAt;
-      _totalCount = local.totalCount;
-      _bossConfigured = constants['projectId']?.isNotEmpty == true;
-      if (_submittedObjectId != submittedObjectId) _submittedRecord = null;
-      _submittedObjectId = submittedObjectId;
-      _loading = false;
-    });
-    unawaited(_readReportedHours());
-    if (queryBoss) {
-      unawaited(refreshBossHoursSilently(date: date, force: forceBoss));
+      // 第二阶段：历史已确认日期跳过冗余日请求；当天/缓存缺失/显式下拉才静默刷新工时。
+      final shouldFetchRemoteHours =
+          forceAttendance ||
+          _repository.hasCustomWorkHoursLoader ||
+          !local.isConfirmedHistory;
+      if (!shouldFetchRemoteHours) return;
+
+      final freshHours = await _repository.loadRemoteHours(date);
+      if (!mounted ||
+          seq != _loadSeq ||
+          !DateHelper.isSameDay(date, _selectedDate)) {
+        return;
+      }
+      setState(() {
+        _draft = WorkLogDraft(
+          date: local.draft.date,
+          entry: local.draft.entry,
+          hours: freshHours,
+        );
+      });
+    } catch (_) {
+      if (!mounted || seq != _loadSeq) return;
+      setState(() {
+        _loading = false;
+        if (_draft?.date != DateHelper.formatDate(date)) _draft = null;
+      });
+      _showMessage('日志加载失败，请下拉刷新');
     }
-
-    // 第二阶段：历史已确认日期跳过冗余日请求；当天/缓存缺失/显式下拉才静默刷新工时。
-    final shouldFetchRemoteHours =
-        forceAttendance ||
-        _repository.hasCustomWorkHoursLoader ||
-        !local.isConfirmedHistory;
-    if (!shouldFetchRemoteHours) return;
-
-    final freshHours = await _repository.loadRemoteHours(date);
-    if (!mounted ||
-        seq != _loadSeq ||
-        !DateHelper.isSameDay(date, _selectedDate)) {
-      return;
-    }
-    setState(() {
-      _draft = WorkLogDraft(
-        date: local.draft.date,
-        entry: local.draft.entry,
-        hours: freshHours,
-      );
-    });
   }
 
   /// 周条选中某一天。
@@ -459,7 +459,19 @@ class WorkLogScreenState extends State<WorkLogScreen> {
       }
       if (!mounted || !widget.isActive) return;
       setState(() => _weeklyProgress = '正在核对项目和审核人…');
-      final constants = await _prepareWeeklyConstants(plan, scope);
+      BossWriteIdentity? preparedIdentity;
+      final constants = await _prepareWeeklyConstants(
+        plan,
+        scope,
+        (value) => preparedIdentity = value,
+      );
+      final writeIdentity = preparedIdentity;
+      if (writeIdentity == null ||
+          writeIdentity.authRevision != authRevision ||
+          writeIdentity.scope != scope) {
+        _showMessage('账号尚未确认，请重新登录');
+        return;
+      }
       if (constants == null || !mounted || !widget.isActive) return;
       if (!await WeeklyReportDialog.confirm(
             context: context,
@@ -477,7 +489,7 @@ class WorkLogScreenState extends State<WorkLogScreen> {
           planner,
           plan,
           constants,
-          (scope: scope, authRevision: authRevision),
+          writeIdentity,
           storage,
           balance,
         ),
@@ -522,10 +534,12 @@ class WorkLogScreenState extends State<WorkLogScreen> {
   Future<Map<String, Map<String, String>>?> _prepareWeeklyConstants(
     WeeklyReportPlan plan,
     String scope,
+    void Function(BossWriteIdentity?) onIdentity,
   ) async {
     final projects = plan.rows.map((row) => row.entry.projectName).toSet();
     final resolved = await BossSessionRunner.run((controller) async {
       final service = WorkLogSubmitService(controller);
+      onIdentity(await service.captureWriteIdentity());
       return {
         for (final project in projects)
           project: await service.resolveConstants(project),
@@ -595,88 +609,102 @@ class WorkLogScreenState extends State<WorkLogScreen> {
     WeeklyReportPlanService planner,
     WeeklyReportPlan approved,
     Map<String, Map<String, String>> constants,
-    ({String scope, int authRevision}) identity,
+    BossWriteIdentity identity,
     StorageService storage,
     MonthlyReportBalanceService balance,
   ) async {
     final approvedByDate = {
       for (final row in approved.rows) row.entry.date: row,
     };
-    WeeklyReportSubmitOutcome? outcome;
-    final result = await BossSessionRunner.run((controller) async {
-      final service = WorkLogSubmitService(
-        controller,
-        storage: storage,
-        monthlyBalanceService: balance,
-      );
-      late WeeklyReportPlan current;
-      outcome = await WeeklyReportSubmitService.submit(
-        rows: approved.rows,
-        constantsByProject: constants,
-        canSubmit: (completedDates) async {
-          if (!mounted ||
-              !widget.isActive ||
-              await storage.loadAuthRevision() != identity.authRevision) {
-            return false;
-          }
-          current = await planner.load();
-          if (!mounted ||
-              !widget.isActive ||
-              current.scope != identity.scope ||
-              current.start != approved.start ||
-              current.blockedReason != null ||
-              current.earlierDate != null ||
-              current.rows.length !=
-                  approved.rows.length - completedDates.length) {
-            return false;
-          }
-          return completedDates.every((date) {
-                final month = current.snapshotsByMonth[date.substring(0, 7)];
-                return month?.reportedByDate[date] ==
-                    approvedByDate[date]?.suggested;
-              }) &&
-              current.rows.every((row) {
-                final original = approvedByDate[row.entry.date];
-                return original != null &&
-                    !completedDates.contains(row.entry.date) &&
-                    row.actual == original.actual &&
-                    row.suggested == original.suggested &&
-                    jsonEncode(row.entry.toJson()) ==
-                        jsonEncode(original.entry.toJson());
-              });
-        },
-        submitRow: (entry, actWork, config) async {
-          final result = await service.submit(
-            entry: entry,
-            actWork: actWork,
-            constants: config,
-            monthlyBalance:
-                current.snapshotsByMonth[entry.date.substring(0, 7)]!,
-            expectedIdentity: identity,
-          );
-          if (result.status == WorkLogSubmitStatus.deferred) {
-            await storage.markBossHoursDateChanged(
-              entry.date,
-              expectedScope: identity.scope,
-              expectedAuthRevision: identity.authRevision,
+    WeeklyReportSubmitOutcome? progress;
+    var closed = false;
+    final result = await BossSessionRunner.run(
+      (controller) async {
+        final service = WorkLogSubmitService(
+          controller,
+          storage: storage,
+          monthlyBalanceService: balance,
+        );
+        late WeeklyReportPlan current;
+        final completed = await WeeklyReportSubmitService.submit(
+          rows: approved.rows,
+          isActive: () =>
+              !closed && BossSessionRunner.isActionActive(controller),
+          onProgress: (snapshot) {
+            if (!closed && BossSessionRunner.isActionActive(controller)) {
+              progress = snapshot;
+            }
+          },
+          constantsByProject: constants,
+          canSubmit: (completedDates) async {
+            if (!mounted ||
+                !widget.isActive ||
+                await storage.loadAuthRevision() != identity.authRevision) {
+              return false;
+            }
+            current = await planner.load();
+            if (!mounted ||
+                !widget.isActive ||
+                current.scope != identity.scope ||
+                current.start != approved.start ||
+                current.blockedReason != null ||
+                current.earlierDate != null ||
+                current.rows.length !=
+                    approved.rows.length - completedDates.length) {
+              return false;
+            }
+            return completedDates.every((date) {
+                  final month = current.snapshotsByMonth[date.substring(0, 7)];
+                  return month?.reportedByDate[date] ==
+                      approvedByDate[date]?.suggested;
+                }) &&
+                current.rows.every((row) {
+                  final original = approvedByDate[row.entry.date];
+                  return original != null &&
+                      !completedDates.contains(row.entry.date) &&
+                      row.actual == original.actual &&
+                      row.suggested == original.suggested &&
+                      jsonEncode(row.entry.toJson()) ==
+                          jsonEncode(original.entry.toJson());
+                });
+          },
+          submitRow: (entry, actWork, config) async {
+            final result = await service.submit(
+              entry: entry,
+              actWork: actWork,
+              constants: config,
+              monthlyBalance:
+                  current.snapshotsByMonth[entry.date.substring(0, 7)]!,
+              identity: identity,
             );
-          }
-          return result;
-        },
-      );
-      return outcome;
-    }, expectedScope: identity.scope);
+            if (result.status == WorkLogSubmitStatus.deferred) {
+              await storage.markBossHoursDateChanged(
+                entry.date,
+                expectedScope: identity.scope,
+                expectedAuthRevision: identity.authRevision,
+              );
+            }
+            return result;
+          },
+        );
+        if (!closed && BossSessionRunner.isActionActive(controller)) {
+          progress = completed;
+        }
+        return completed;
+      },
+      expectedScope: identity.scope,
+      actionTimeout: const Duration(minutes: 5),
+    );
+    closed = true;
     if (!mounted) return null;
-    final completed = outcome;
-    if (completed == null) {
-      _showMessage(
-        result.status == BossSessionStatus.noSession
-            ? '华天登录已失效，请重新登录后核对'
-            : '未能启动周日报填报，请稍后重试',
-      );
-      return null;
-    }
-    return completed;
+    return result.value ??
+        progress ??
+        WeeklyReportSubmitOutcome.notStarted(
+          approvedByDate.keys,
+          result.status == BossSessionStatus.noSession
+              ? '华天登录已失效，请重新登录后核对'
+              : '未能开始逐日填报，请刷新后核对方案',
+        );
   }
 
   /// 就地提交当天日志，**不跳转网页**。
@@ -720,10 +748,14 @@ class WorkLogScreenState extends State<WorkLogScreen> {
     _editingSubmitted = true;
     if (mounted) setState(() {});
     try {
+      BossWriteIdentity? editIdentity;
       _showMessage('正在读取 BOSS 已提交日志…');
       Future<BossSessionResult<BossWorkLogRecord>> loadRecord() {
-        return BossSessionRunner.run<BossWorkLogRecord>((controller) {
-          return WorkLogSubmitService(controller).loadSubmittedLog(objectId);
+        return BossSessionRunner.run<BossWorkLogRecord>((controller) async {
+          final service = WorkLogSubmitService(controller);
+          editIdentity = await service.captureWriteIdentity();
+          if (editIdentity == null) return null;
+          return service.loadSubmittedLog(objectId, identity: editIdentity!);
         });
       }
 
@@ -736,7 +768,7 @@ class WorkLogScreenState extends State<WorkLogScreen> {
       }
       final record = loaded.value;
       if (!loaded.isOk || record == null) {
-        _showMessage('未能读取原日志，本次不会修改，请稍后重试');
+        _showMessage('未能确认原日志，请先在当前 BOSS 账号的我的工作日志中打开该记录');
         return;
       }
 
@@ -752,6 +784,7 @@ class WorkLogScreenState extends State<WorkLogScreen> {
         return BossSessionRunner.run<WorkLogUpdateResult>((controller) {
           return WorkLogSubmitService(controller).updateSubmittedLog(
             record: record,
+            identity: editIdentity!,
             title: edited.title,
             content: edited.content,
             actWork: edited.actWork,
@@ -774,12 +807,8 @@ class WorkLogScreenState extends State<WorkLogScreen> {
 
       switch (result.status) {
         case WorkLogUpdateStatus.updated:
-          final updatedData = WorkLogEditScript.buildUpdatedData(
-            record: record,
-            title: edited.title,
-            content: edited.content,
-            actWork: edited.actWork,
-          );
+        case WorkLogUpdateStatus.readbackDiffers:
+          final updatedData = {...record.rawData, ...?result.readback};
           setState(() {
             _submittedRecord = BossWorkLogRecord(
               objectId: objectId,
@@ -787,7 +816,14 @@ class WorkLogScreenState extends State<WorkLogScreen> {
             );
           });
           _weekStripKey.currentState?.refresh();
-          _showMessage('修改成功，已重新读取原日志确认');
+          if (result.status == WorkLogUpdateStatus.updated) {
+            _showMessage('修改成功，已重新读取原日志确认');
+          } else {
+            final actual = WorkTimeCalculator.formatHours(result.hours!);
+            _showMessage(
+              '${result.message}。输入 ${edited.actWork} 小时，BOSS 当前 $actual 小时，请核对日志',
+            );
+          }
           unawaited(
             refreshBossHoursSilently(
               date: DateTime.parse(record.date),
@@ -815,12 +851,18 @@ class WorkLogScreenState extends State<WorkLogScreen> {
   }) async {
     _showMessage('正在后台连接 BOSS…');
 
+    BossWriteIdentity? preparedIdentity;
     final prepared = await PerfFrameProbe.measure(
       'boss.submit.prepare',
       () => BossSessionRunner.run<_SubmitPreparation>((controller) async {
         final service = WorkLogSubmitService(controller);
+        preparedIdentity = await service.captureWriteIdentity();
+        if (preparedIdentity == null) {
+          return const _SubmitPreparation.failed('无法确认当前账号', null);
+        }
         final existingHours = await service.queryAndCacheExistingHours(
           draft.date,
+          identity: preparedIdentity,
         );
         if (existingHours == null || existingHours > 0) {
           return _SubmitPreparation.preflightBlocked(existingHours);
@@ -1014,6 +1056,8 @@ class WorkLogScreenState extends State<WorkLogScreen> {
       break;
     }
 
+    final identity = preparedIdentity;
+    if (identity == null) return;
     _showMessage('正在提交…');
     final result = await BossSessionRunner.run<WorkLogSubmitResult>((
       controller,
@@ -1022,6 +1066,8 @@ class WorkLogScreenState extends State<WorkLogScreen> {
         entry: entry,
         actWork: actWork,
         constants: constants,
+        identity: identity,
+
         monthlyBalance: monthlyBalance,
       );
     });
@@ -1052,7 +1098,7 @@ class WorkLogScreenState extends State<WorkLogScreen> {
           return;
       }
     }
-    _showMessage('网络通信不稳定，本次已暂缓提交');
+    _showMessage('提交结果待核实，请先刷新当日已填记录');
   }
 
   /// 拿项目清单：准备阶段已经扫到就直接用，扫空了就现场再扫一次（带重试）。
@@ -1248,7 +1294,9 @@ class WorkLogScreenState extends State<WorkLogScreen> {
                   WeekStrip(
                     key: _weekStripKey,
                     selectedDate: _selectedDate,
-                    onDateSelected: _selectDate,
+                    onDateSelected: (date) {
+                      if (!_submitting && !_editingSubmitted) _selectDate(date);
+                    },
                     loadWeek: _repository.loadWeek,
                   ),
                   const SizedBox(height: 12),
@@ -1434,9 +1482,7 @@ class WorkLogScreenState extends State<WorkLogScreen> {
       decoration: BoxDecoration(
         color: LegacyThemeColors.panel(context, AppColors.warningLight),
         borderRadius: BorderRadius.circular(14),
-        border: Border.all(
-          color: AppColors.warning.withValues(alpha: 0.65),
-        ),
+        border: Border.all(color: AppColors.warning.withValues(alpha: 0.65)),
       ),
       padding: const EdgeInsets.all(14),
       child: Column(
@@ -1444,11 +1490,7 @@ class WorkLogScreenState extends State<WorkLogScreen> {
         children: [
           Row(
             children: [
-              Icon(
-                Icons.auto_fix_high,
-                size: 19,
-                color: AppColors.warningDark,
-              ),
+              Icon(Icons.auto_fix_high, size: 19, color: AppColors.warningDark),
               const SizedBox(width: 10),
               Expanded(
                 child: Column(

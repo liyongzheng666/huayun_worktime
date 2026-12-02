@@ -6,6 +6,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:hikiot_worktime/services/boss_credentials_service.dart';
 import 'package:hikiot_worktime/services/boss_session_runner.dart';
 import 'package:hikiot_worktime/services/storage_service.dart';
+import 'package:hikiot_worktime/screens/work_report_webview_screen.dart';
+import 'package:hikiot_worktime/services/work_log_submit_service.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 class _RecoveryPlatform extends InAppWebViewPlatform {
@@ -13,6 +15,10 @@ class _RecoveryPlatform extends InAppWebViewPlatform {
   String? rejection;
   int passwordsSent = 0;
   int probes = 0;
+  Completer<void>? startupGate;
+  Completer<void>? probeGate;
+  Completer<void>? releaseGate;
+  int navigations = 0;
   final passwordStarted = Completer<void>();
   Completer<void>? authenticationGate;
   final views = <_RecoveryView>[];
@@ -32,9 +38,13 @@ class _RecoveryView extends PlatformHeadlessInAppWebView {
   final _RecoveryController webViewController;
   bool disposed = false;
   @override
-  Future<void> run() async {}
+  Future<void> run() async =>
+      await webViewController.platform.startupGate?.future;
   @override
-  Future<void> dispose() async => disposed = true;
+  Future<void> dispose() async {
+    disposed = true;
+    await webViewController.platform.releaseGate?.future;
+  }
 }
 
 class _RecoveryController extends PlatformInAppWebViewController {
@@ -47,7 +57,13 @@ class _RecoveryController extends PlatformInAppWebViewController {
   bool authenticated;
   bool requested = false;
   @override
-  Future<void> reload() async {
+  Future<void> loadUrl({
+    required URLRequest urlRequest,
+    Uri? iosAllowingReadAccessTo,
+    WebUri? allowingReadAccessTo,
+  }) async {
+    expect(urlRequest.url.toString(), WorkReportEntry.host);
+    platform.navigations++;
     authenticated = platform.cookieAuthenticated;
   }
 
@@ -77,9 +93,11 @@ class _RecoveryController extends PlatformInAppWebViewController {
       }
       return '{"ok":true,"started":true}';
     }
+    await platform.probeGate?.future;
     platform.probes++;
     return jsonEncode({
       'ready': authenticated,
+      if (authenticated) 'userCode': 'test-user',
       'phase': authenticated
           ? 'businessSession'
           : requested
@@ -110,8 +128,30 @@ void main() {
     userName: 'test-user',
     password: 'fake-password',
   );
-  test('明确登录页立即返回noSession，不空轮询20秒', () async {
+  test('仅绑定 scope 的旧会话须显式确认 BOSS 身份后才能复用', () async {
     await credentials.bindCurrentSession();
+    platform.cookieAuthenticated = true;
+    var reads = 0;
+    Future<BossSessionResult<int>> read() => BossSessionRunner.run<int>(
+      (_) async => ++reads,
+      credentialsService: credentials,
+    );
+    expect((await read()).status, BossSessionStatus.noSession);
+    expect(platform.views, isEmpty);
+    expect(reads, 0);
+    expect(
+      await BossSessionRunner.bindWebSession(credentialsService: credentials),
+      isTrue,
+    );
+    expect(
+      await credentials.boundUserName((await credentials.currentScope())!),
+      'test-user',
+    );
+    expect((await read()).value, 1);
+  });
+
+  test('明确登录页立即返回noSession，不空轮询20秒', () async {
+    await credentials.bindCurrentSession(userName: 'test-user');
     var actions = 0;
     final result = await BossSessionRunner.run<String>((_) async {
       actions++;
@@ -152,10 +192,17 @@ void main() {
     final results = await Future.wait([first, second]);
     expect(results.every((result) => result.value == 'done'), isTrue);
     expect(actions, 2);
+    expect(platform.navigations, 1);
     expect(platform.passwordsSent, 1);
     expect(platform.views.length, 2);
   });
-  for (final reason in ['passwordRejected', 'accountLocked', 'requiresWeb']) {
+  for (final reason in [
+    'passwordRejected',
+    'accountLocked',
+    'requiresWeb',
+    'groupRequired',
+    'unknownUser',
+  ]) {
     test('$reason停用自动登录，下次后台请求不再次发送密码', () async {
       await remember();
       platform.rejection = reason;
@@ -173,6 +220,57 @@ void main() {
       expect((await run()).status, BossSessionStatus.noSession);
       expect(platform.passwordsSent, 1);
       expect(actions, 0);
+    });
+  }
+  test('认证完成后长业务独享时限', () async {
+    await credentials.bindCurrentSession(userName: 'test-user');
+    platform.cookieAuthenticated = true;
+    final result = await BossSessionRunner.run<String>(
+      (_) async {
+        await Future<void>.delayed(const Duration(milliseconds: 150));
+        return '完成';
+      },
+      credentialsService: credentials,
+      timeout: const Duration(milliseconds: 100),
+      actionTimeout: const Duration(seconds: 1),
+    );
+    expect(result.value, '完成');
+  });
+  for (final stage in ['启动', '探测', '业务返回', '释放']) {
+    test('隐藏视图的$stage卡住后结束等待，迟到结果不重放业务', () async {
+      await credentials.bindCurrentSession(userName: 'test-user');
+      platform.cookieAuthenticated = true;
+      final gate = Completer<void>();
+      if (stage == '启动') platform.startupGate = gate;
+      if (stage == '探测') platform.probeGate = gate;
+      if (stage == '释放') platform.releaseGate = gate;
+      var actions = 0;
+      final lateScript = Completer<String?>();
+      final first = await BossSessionRunner.run<String>(
+        (controller) async {
+          actions++;
+          if (stage == '业务返回') {
+            await gate.future;
+            lateScript.complete(
+              await WorkLogSubmitService(controller).runScript('late'),
+            );
+          }
+          return '一次';
+        },
+        credentialsService: credentials,
+        timeout: const Duration(milliseconds: 80),
+        actionTimeout: const Duration(milliseconds: 80),
+      ).timeout(const Duration(seconds: 1));
+      expect(first.value, stage == '释放' ? '一次' : isNull);
+      expect(actions, stage == '释放' || stage == '业务返回' ? 1 : 0);
+      expect(platform.views.single.disposed, isTrue);
+      gate.complete();
+      if (stage == '业务返回') expect(await lateScript.future, isNull);
+      final next = await BossSessionRunner.run<String>(
+        (_) async => '新查询',
+        credentialsService: credentials,
+      );
+      expect(next.value, '新查询');
     });
   }
   test('业务已开始后的异常不通过恢复机制重放保存', () async {

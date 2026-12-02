@@ -1,11 +1,13 @@
 import 'dart:collection';
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 
 import '../core/theme/theme.dart';
+import '../utils/work_log_edit_script.dart';
 import '../services/storage_service.dart';
 import '../services/work_log_submit_service.dart';
 import '../services/work_log_repository.dart';
@@ -133,34 +135,35 @@ class _WorkReportWebViewScreenState extends State<WorkReportWebViewScreen> {
             tooltip: '粘贴链接打开',
             onPressed: _openFromClipboard,
           ),
-          PopupMenuButton<String>(
-            icon: const Icon(Icons.more_vert),
-            tooltip: '开发者工具',
-            // 「同步本月 BOSS 工时」已并入月度页的「全量更新工时」，
-            // 不在这里重复提供入口——同一件事两个地方触发，
-            // 用户既记不住又容易只更新了一半。
-            onSelected: (value) {
-              switch (value) {
-                case 'dom':
-                  _exportPageStructure();
-                case 'clearCapture':
-                  _clearCapture();
-                case 'exportCapture':
-                  _exportCapture();
-                case 'exportProjects':
-                  _exportProjects();
-                case 'exportServices':
-                  _exportServices();
-              }
-            },
-            itemBuilder: (_) => const [
-              PopupMenuItem(value: 'dom', child: Text('导出页面结构')),
-              PopupMenuItem(value: 'clearCapture', child: Text('① 清空抓包')),
-              PopupMenuItem(value: 'exportCapture', child: Text('② 导出抓包')),
-              PopupMenuItem(value: 'exportProjects', child: Text('导出项目候选')),
-              PopupMenuItem(value: 'exportServices', child: Text('导出服务清单')),
-            ],
-          ),
+          if (kDebugMode)
+            PopupMenuButton<String>(
+              icon: const Icon(Icons.more_vert),
+              tooltip: '开发者工具',
+              // 「同步本月 BOSS 工时」已并入月度页的「全量更新工时」，
+              // 不在这里重复提供入口——同一件事两个地方触发，
+              // 用户既记不住又容易只更新了一半。
+              onSelected: (value) {
+                switch (value) {
+                  case 'dom':
+                    _exportPageStructure();
+                  case 'clearCapture':
+                    _clearCapture();
+                  case 'exportCapture':
+                    _exportCapture();
+                  case 'exportProjects':
+                    _exportProjects();
+                  case 'exportServices':
+                    _exportServices();
+                }
+              },
+              itemBuilder: (_) => const [
+                PopupMenuItem(value: 'dom', child: Text('导出页面结构')),
+                PopupMenuItem(value: 'clearCapture', child: Text('① 清空抓包')),
+                PopupMenuItem(value: 'exportCapture', child: Text('② 导出请求统计')),
+                PopupMenuItem(value: 'exportProjects', child: Text('导出项目候选')),
+                PopupMenuItem(value: 'exportServices', child: Text('导出诊断统计')),
+              ],
+            ),
         ],
       ),
       body: Column(
@@ -422,7 +425,7 @@ class _WorkReportWebViewScreenState extends State<WorkReportWebViewScreen> {
             captureStoreName: WorkLogRequestCapture.storeName,
           ),
         );
-        debugPrint('[日志提交] 会话探测 #$attempt = ${probe?.toString()}');
+        debugPrint('[日志提交] 会话探测 #$attempt');
         final decoded = jsonDecode(probe?.toString() ?? '{}');
         if (decoded is Map && decoded['ready'] == true) {
           if (!mounted) return;
@@ -477,7 +480,15 @@ class _WorkReportWebViewScreenState extends State<WorkReportWebViewScreen> {
     // 出差、补录、打卡异常这些场景本来就该由用户自己定工时。
 
     final service = WorkLogSubmitService(controller);
-    final existingHours = await service.queryAndCacheExistingHours(draft.date);
+    final identity = await service.captureWriteIdentity();
+    if (identity == null) {
+      _notify('无法确认当前账号，请重新登录');
+      return;
+    }
+    final existingHours = await service.queryAndCacheExistingHours(
+      draft.date,
+      identity: identity,
+    );
     if (!mounted) return;
     if (existingHours == null) {
       _notify('网络通信不稳定，未能确认 ${draft.date} 是否已提交，本次已暂缓');
@@ -585,6 +596,7 @@ class _WorkReportWebViewScreenState extends State<WorkReportWebViewScreen> {
     }
 
     final result = await service.submit(
+      identity: identity,
       entry: entry,
       actWork: actWork,
       constants: constants,
@@ -638,11 +650,18 @@ class _WorkReportWebViewScreenState extends State<WorkReportWebViewScreen> {
       final controller = _controller;
       if (controller != null) {
         final service = WorkLogSubmitService(controller);
-        final saves = await service.readConfirmedWebSaves();
+        final identity = await service.captureWriteIdentity();
+        if (!mounted) return;
+        final saves = identity == null
+            ? const <BossWorkLogReference>[]
+            : await service.readConfirmedWebSaves(identity);
         if (!mounted) return;
         // 同一轮在同一天连续保存，只回读一次最终合计；每个抓包事件只消费一次。
         for (final date in saves.map((save) => save.date).toSet()) {
-          await service.refreshReportedHoursAfterSave(date);
+          await service.refreshReportedHoursAfterSave(
+            date,
+            identity: identity!,
+          );
           if (!mounted) return;
         }
         final reference = await service.rememberLatestViewedLog();
@@ -892,6 +911,12 @@ class _WorkReportWebViewScreenState extends State<WorkReportWebViewScreen> {
     _notify('正在同步 $monthKey 的 BOSS 工时，约需数十秒…');
 
     try {
+      final service = WorkLogSubmitService(controller);
+      final identity = await service.captureWriteIdentity();
+      if (identity == null) {
+        _notify('请先确认当前 BOSS 账号');
+        return false;
+      }
       final revision = StorageService.bossHoursRevision;
       final result = await WorkLogBossHours.fetchMonth(
         controller: controller,
@@ -907,10 +932,13 @@ class _WorkReportWebViewScreenState extends State<WorkReportWebViewScreen> {
         return false;
       }
 
+      if (await service.captureWriteIdentity() != identity) return false;
       await StorageService().saveBossHours(
         monthKey,
         hours,
         expectedRevision: revision,
+        expectedScope: identity.scope,
+        expectedAuthRevision: identity.authRevision,
       );
       if (!mounted) return false;
       _notify('已同步 $monthKey：${hours.length} 天有填报记录');
@@ -938,6 +966,7 @@ class _WorkReportWebViewScreenState extends State<WorkReportWebViewScreen> {
 
   /// 导出抓到的写请求（POST/PUT 等），保存动作必在其中。
   Future<void> _exportCapture() async {
+    if (!kDebugMode) return;
     final controller = _controller;
     if (controller == null) return;
 
@@ -950,7 +979,7 @@ class _WorkReportWebViewScreenState extends State<WorkReportWebViewScreen> {
 
       await Clipboard.setData(ClipboardData(text: text));
       if (!mounted) return;
-      _notify('已复制抓包结果（${text.length} 字符）');
+      _notify('已复制请求统计（${text.length} 字符）');
     } catch (e) {
       _notify('导出抓包失败: $e');
     }
@@ -958,10 +987,8 @@ class _WorkReportWebViewScreenState extends State<WorkReportWebViewScreen> {
 
   /// 导出扫到的项目候选，用于核对「我的项目」网格有没有被抓到。
   ///
-  /// 与「导出抓包」不同，**这份输出可以安全外发**：只含项目名与
-  /// `PROJECT_` 标识，不含任何凭据。原始抓包里每个请求体都带明文
-  /// `Password`（见 docs/踩坑记录.md 3.12），那份绝不能外发。
   Future<void> _exportProjects() async {
+    if (!kDebugMode) return;
     final controller = _controller;
     if (controller == null) return;
 
@@ -994,15 +1021,9 @@ class _WorkReportWebViewScreenState extends State<WorkReportWebViewScreen> {
     }
   }
 
-  /// 导出页面调过哪些服务，用于定位「按关键字查项目」这类接口。
-  ///
-  /// 踩坑记录 3.15：**找服务名比扫响应内容可靠得多**。BOSS 所有业务共用
-  /// 同一个 DataService 入口，靠 `para.ServiceUri` 区分；知道服务名和它吃
-  /// 哪些参数，就能照着重放，不必再靠猜响应形状碰运气。
-  ///
-  /// 输出已由诊断脚本就地打码（`Password` / `LoginID` 一律替换为 `***`，
-  /// 服务参数只取键名不取值），**可以安全外发**。
+  /// 导出各页面的请求数量、会话就绪状态与项目扫描结果。
   Future<void> _exportServices() async {
+    if (!kDebugMode) return;
     final controller = _controller;
     if (controller == null) return;
 
@@ -1017,11 +1038,11 @@ class _WorkReportWebViewScreenState extends State<WorkReportWebViewScreen> {
       // 而「未捕获到会话」这一句才是用户真正要看到的
       _notify(
         conclusion == null || conclusion.isEmpty
-            ? '已复制服务清单（凭据已打码）'
-            : '已复制服务清单。$conclusion',
+            ? '已复制诊断统计（凭据已打码）'
+            : '已复制诊断统计。$conclusion',
       );
     } catch (e) {
-      _notify('导出服务清单失败: $e');
+      _notify('导出诊断统计失败: $e');
     }
   }
 
@@ -1096,6 +1117,7 @@ class _WorkReportWebViewScreenState extends State<WorkReportWebViewScreen> {
   ///
   /// 表单由脚本动态生成，静态 HTML 里看不到，只能在真机登录后现场抓取。
   Future<void> _exportPageStructure() async {
+    if (!kDebugMode) return;
     final controller = _controller;
     if (controller == null) return;
 
@@ -1103,59 +1125,9 @@ class _WorkReportWebViewScreenState extends State<WorkReportWebViewScreen> {
       final result = await controller.evaluateJavascript(
         source: '''
           (function() {
-            // 页面未使用标准 <label for>，只能从控件周围的可见文字反推标签。
-            function nearbyLabel(el) {
-              // 1) 标准 label
-              if (el.labels && el.labels[0]) {
-                var t = el.labels[0].innerText.trim();
-                if (t) return t;
-              }
-              // 2) 表格布局：当前单元格的前一个单元格
-              var cell = el.closest('td, th');
-              if (cell && cell.previousElementSibling) {
-                var t2 = (cell.previousElementSibling.innerText || '').trim();
-                if (t2 && t2.length < 30) return t2;
-              }
-              // 3) 向上找最多 4 层，取容器内不属于任何表单控件的文字
-              var node = el.parentElement;
-              for (var depth = 0; node && depth < 4; depth++, node = node.parentElement) {
-                var clone = node.cloneNode(true);
-                var controls = clone.querySelectorAll('input, select, textarea, button');
-                for (var i = 0; i < controls.length; i++) {
-                  controls[i].parentNode && controls[i].parentNode.removeChild(controls[i]);
-                }
-                var text = (clone.innerText || '').replace(/\\s+/g, ' ').trim();
-                if (text && text.length > 0 && text.length < 30) return text;
-              }
-              return null;
-            }
-
-            function isVisible(el) {
-              var r = el.getBoundingClientRect();
-              return r.width > 0 && r.height > 0;
-            }
-
             function describe(el, index) {
-              return {
-                i: index,
-                tag: el.tagName,
-                type: el.getAttribute('type'),
-                id: el.id || null,
-                name: el.getAttribute('name'),
-                cls: el.className || null,
-                placeholder: el.getAttribute('placeholder'),
-                labelGuess: nearbyLabel(el),
-                visible: isVisible(el),
-                readOnly: el.readOnly || el.className.indexOf('readonly') >= 0,
-                value: (el.value || '').substring(0, 60),
-                options: el.tagName === 'SELECT'
-                  ? Array.prototype.slice.call(el.options).map(function(o) {
-                      return { text: o.text, value: o.value };
-                    })
-                  : undefined
-              };
+              return {i:index, tag:el.tagName, type:el.type, name:el.name};
             }
-
             var nodes = document.querySelectorAll('input, select, textarea, button');
             var fields = [];
             for (var i = 0; i < nodes.length; i++) {
@@ -1165,8 +1137,7 @@ class _WorkReportWebViewScreenState extends State<WorkReportWebViewScreen> {
             }
 
             return JSON.stringify({
-              url: location.href,
-              title: document.title,
+
               fieldCount: fields.length,
               fields: fields
             }, null, 2);

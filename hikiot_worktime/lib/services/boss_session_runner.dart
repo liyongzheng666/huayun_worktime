@@ -75,56 +75,80 @@ class BossSessionRunner {
   /// 是提示用户去登录，还是打开可见的网页页面。
   static final Map<String, Future<BossLoginResult>> _authentication = {};
 
+  // 每个隐藏视图独享截止时间，可见视图不受后台任务时限影响。
+  static final _actionDeadlines = Expando<DateTime>();
+
+  static bool isActionActive(InAppWebViewController controller) {
+    final deadline = _actionDeadlines[controller];
+    return deadline == null || DateTime.now().isBefore(deadline);
+  }
+
   static Future<BossSessionResult<T>> run<T>(
     Future<T?> Function(InAppWebViewController controller) action, {
     Duration timeout = sessionTimeout,
+    Duration actionTimeout = const Duration(seconds: 90),
     BossCredentialsService? credentialsService,
     String? expectedScope,
   }) async {
     final credentials = credentialsService ?? BossCredentialsService();
+    var deadline = DateTime.now().add(timeout);
     HeadlessInAppWebView? headless;
     try {
-      final scope = await credentials.currentScope();
+      final scope = await credentials.currentScope().before(deadline);
       if (scope == null || (expectedScope != null && scope != expectedScope)) {
         return const BossSessionResult(BossSessionStatus.noSession);
       }
-      final saved = await credentials.loadForCurrentScope();
-      final bound = await credentials.isCurrentSessionBound();
-      // 未经用户确认的主账号不得复用上一账号留下的网页Cookie。
-      if (!bound && saved == null) {
+      final saved = await credentials.loadForCurrentScope().before(deadline);
+      final expectedUserName =
+          saved?.userName ??
+          await credentials.boundUserName(scope).before(deadline);
+      // 旧版仅记主账号 scope，需用户重新确认具体 BOSS 身份才能后台复用。
+      if (expectedUserName == null || expectedUserName.trim().isEmpty) {
         return const BossSessionResult(BossSessionStatus.noSession);
       }
       headless = _createHeadless();
-      await headless.run();
+      await _start(headless, deadline);
       var probe = await _awaitSession(
         headless,
-        timeout,
-        expectedUserName: saved?.userName,
+        deadline.difference(DateTime.now()),
+        expectedUserName: expectedUserName,
       );
       if (probe.needsLogin && saved != null) {
         final restored = await _restoreInView(
           headless,
           saved,
           credentials,
-          timeout,
+          deadline,
         );
         if (!restored.ok) {
           return const BossSessionResult(BossSessionStatus.noSession);
         }
         probe = await _awaitSession(
           headless,
-          timeout,
+          deadline.difference(DateTime.now()),
           expectedUserName: saved.userName,
         );
       }
       final controller = probe.controller;
-      if (controller == null || await credentials.currentScope() != scope) {
+      if (controller == null ||
+          await credentials.currentScope().before(deadline) != scope) {
         return const BossSessionResult(BossSessionStatus.noSession);
       }
-      await credentials.bindCurrentSession(expectedScope: scope);
+      await credentials
+          .bindCurrentSession(expectedScope: scope)
+          .before(deadline);
       // action只执行一次；超时或未知写入结果不能触发再次认证后重放保存。
-      final value = await action(controller);
-      if (await credentials.currentScope() != scope) {
+      if (!DateTime.now().isBefore(deadline)) {
+        return const BossSessionResult(BossSessionStatus.failed);
+      }
+      if (actionTimeout <= Duration.zero) {
+        return const BossSessionResult(BossSessionStatus.failed);
+      }
+      // 月度读取和周报会顺序请求多条记录，从业务真正开始时独立计时。
+      deadline = DateTime.now().add(actionTimeout);
+      _actionDeadlines[controller] = deadline;
+      final value = await action(controller).before(deadline);
+      if (await credentials.currentScope().before(deadline) != scope) {
         return const BossSessionResult(BossSessionStatus.failed);
       }
       return BossSessionResult(BossSessionStatus.ok, value);
@@ -132,7 +156,7 @@ class BossSessionRunner {
       debugPrint('[BOSS 后台会话] 执行失败（详细异常已省略）');
       return const BossSessionResult(BossSessionStatus.failed);
     } finally {
-      await headless?.dispose();
+      await _dispose(headless, deadline);
     }
   }
 
@@ -140,14 +164,18 @@ class BossSessionRunner {
     HeadlessInAppWebView headless,
     BossSavedCredentials saved,
     BossCredentialsService credentials,
-    Duration timeout,
+    DateTime deadline,
   ) async {
     final running = _authentication[saved.scope];
     if (running != null) {
-      final result = await running;
-      if (result.ok && await credentials.currentScope() == saved.scope) {
+      final result = await running.before(deadline);
+      if (result.ok &&
+          await credentials.currentScope().before(deadline) == saved.scope) {
         // 其它隐藏视图需要重新载入，才能消费刚更新的共享Cookie。
-        await headless.webViewController?.reload();
+        _requireTime(deadline);
+        await headless.webViewController
+            ?.loadUrl(urlRequest: URLRequest(url: WebUri(WorkReportEntry.host)))
+            .before(deadline);
       }
       return result;
     }
@@ -158,21 +186,26 @@ class BossSessionRunner {
       headless,
       userName: saved.userName,
       password: saved.password,
-      timeout: timeout,
+      timeout: deadline.difference(DateTime.now()),
+      totalDeadline: deadline,
     );
     _authentication[saved.scope] = future;
     try {
       final result = await future;
-      if (await credentials.currentScope() != saved.scope) {
+      if (await credentials.currentScope().before(deadline) != saved.scope) {
         return const BossLoginResult(ok: false, reason: 'identityChanged');
       }
       if (result.ok) {
-        await credentials.bindCurrentSession(expectedScope: saved.scope);
+        await credentials
+            .bindCurrentSession(expectedScope: saved.scope)
+            .before(deadline);
       } else if (_loginError(result.reason) != null) {
-        final current = await credentials.loadForCurrentScope();
+        final current = await credentials.loadForCurrentScope().before(
+          deadline,
+        );
         if (current?.userName == saved.userName &&
             current?.password == saved.password) {
-          await credentials.disableAutomaticLogin(saved.scope);
+          await credentials.disableAutomaticLogin(saved.scope).before(deadline);
         }
       }
       return result;
@@ -196,34 +229,39 @@ class BossSessionRunner {
 
   /// 手工网页登录完成后，显式绑定当前主账号；不保存或推断密码。
   static Future<bool> bindWebSession({
+    Duration timeout = sessionTimeout,
     BossCredentialsService? credentialsService,
     String? expectedScope,
   }) async {
     final credentials = credentialsService ?? BossCredentialsService();
+    final deadline = DateTime.now().add(timeout);
     HeadlessInAppWebView? headless;
     try {
-      final scope = await credentials.currentScope();
+      final scope = await credentials.currentScope().before(deadline);
       if (scope == null || (expectedScope != null && scope != expectedScope)) {
         return false;
       }
-      final saved = await credentials.loadForCurrentScope();
+      final saved = await credentials.loadForCurrentScope().before(deadline);
       headless = _createHeadless();
-      await headless.run();
+      await _start(headless, deadline);
       final probe = await _awaitSession(
         headless,
-        sessionTimeout,
+        deadline.difference(DateTime.now()),
         expectedUserName: saved?.userName,
       );
       if (probe.controller == null ||
-          await credentials.currentScope() != scope) {
+          (probe.userCode?.trim().isEmpty ?? true) ||
+          await credentials.currentScope().before(deadline) != scope) {
         return false;
       }
-      await credentials.bindCurrentSession(expectedScope: scope);
+      await credentials
+          .bindCurrentSession(expectedScope: scope, userName: probe.userCode)
+          .before(deadline);
       return true;
     } catch (_) {
       return false;
     } finally {
-      await headless?.dispose();
+      await _dispose(headless, deadline);
     }
   }
 
@@ -236,6 +274,7 @@ class BossSessionRunner {
     String? expectedScope,
   }) async {
     final credentials = credentialsService ?? BossCredentialsService();
+    final deadline = DateTime.now().add(timeout);
     HeadlessInAppWebView? headless;
     try {
       final scope = await credentials.currentScope();
@@ -247,7 +286,7 @@ class BossSessionRunner {
         );
       }
       headless = _createHeadless();
-      await headless.run().timeout(timeout);
+      await _start(headless, deadline);
       final result = await _loginInView(
         headless,
         userName: userName,
@@ -261,13 +300,18 @@ class BossSessionRunner {
           message: '主账号已变化，请重新确认登录',
         );
       }
-      if (result.ok) await credentials.bindCurrentSession(expectedScope: scope);
+      if (result.ok) {
+        await credentials.bindCurrentSession(
+          expectedScope: scope,
+          userName: userName.trim(),
+        );
+      }
       return result;
     } catch (_) {
       debugPrint('[BOSS 后台登录] 执行失败（详细异常已省略）');
       return const BossLoginResult(ok: false, message: '后台登录失败，请稍后重试');
     } finally {
-      await headless?.dispose();
+      await _dispose(headless, deadline);
     }
   }
 
@@ -276,6 +320,7 @@ class BossSessionRunner {
     required String userName,
     required String password,
     required Duration timeout,
+    DateTime? totalDeadline,
   }) async {
     try {
       var deadline = DateTime.now().add(timeout);
@@ -293,7 +338,7 @@ class BossSessionRunner {
                     expectedUserName: userName.trim(),
                   ),
                 )
-                .timeout(deadline.difference(DateTime.now()));
+                .before(deadline);
             final decoded = jsonDecode(probe?.toString() ?? '{}');
             if (decoded is Map) {
               if (decoded['ready'] == true) {
@@ -322,7 +367,7 @@ class BossSessionRunner {
                       password: password,
                     ),
                   )
-                  .timeout(deadline.difference(DateTime.now()));
+                  .before(deadline);
               final start = BossLoginScript.parse(raw?.toString());
               if (start.status == BossLoginStartStatus.failed) {
                 final data = jsonDecode(raw?.toString() ?? '{}');
@@ -336,7 +381,7 @@ class BossSessionRunner {
               if (start.status == BossLoginStartStatus.started) {
                 started = true;
                 phase = 'authenticating';
-                deadline = DateTime.now().add(timeout);
+                deadline = totalDeadline ?? DateTime.now().add(timeout);
                 polling.reset();
               }
             }
@@ -368,6 +413,8 @@ class BossSessionRunner {
 
   // 网页只回传固定错误码，避免显示包含请求参数的服务端异常。
   static String? _loginError(Object? reason) => switch (reason) {
+    'unknownUser' => 'BOSS 未找到该账号，请核对账号',
+    'groupRequired' => 'BOSS 需要选择组织，请使用“网页登录”完成',
     'passwordRejected' => 'BOSS 密码不正确，请核对后重试',
     'accountLocked' => 'BOSS 登录错误次数过多，请稍后重试或联系管理员',
     'requiresWeb' => 'BOSS 需要额外确认，请使用“网页登录”完成',
@@ -375,6 +422,47 @@ class BossSessionRunner {
     'authenticationFailed' => 'BOSS 未完成认证，请核对账号密码或稍后重试',
     _ => null,
   };
+
+  static void _requireTime(DateTime deadline) {
+    if (!DateTime.now().isBefore(deadline)) throw TimeoutException('BOSS 操作超时');
+  }
+
+  static Future<void> _start(
+    HeadlessInAppWebView view,
+    DateTime deadline,
+  ) async {
+    _requireTime(deadline);
+    final startup = view.run();
+    try {
+      await startup.before(deadline);
+    } on TimeoutException {
+      // 原生启动无法取消。若稍后才创建成功，补一次释放，避免遗留隐藏页面。
+      unawaited(
+        startup.then<void>(
+          (_) => _dispose(view, deadline),
+          onError: (Object _) {},
+        ),
+      );
+      rethrow;
+    }
+  }
+
+  static Future<void> _dispose(
+    HeadlessInAppWebView? view,
+    DateTime deadline,
+  ) async {
+    if (view == null) return;
+    try {
+      final remaining = deadline.difference(DateTime.now());
+      const cleanupLimit = Duration(seconds: 2);
+      await view.dispose().timeout(
+        remaining < cleanupLimit ? remaining : cleanupLimit,
+      );
+    } catch (_) {
+      // 释放失败不能拖住在途查询，也不能改变已收到的保存结果。
+      debugPrint('[BOSS 后台会话] 隐藏页面释放未确认');
+    }
+  }
 
   static HeadlessInAppWebView _createHeadless() {
     return HeadlessInAppWebView(
@@ -410,16 +498,21 @@ class BossSessionRunner {
       final controller = headless.webViewController;
       if (controller != null) {
         try {
-          final probe = await controller.evaluateJavascript(
-            source: BossSessionScript.buildReadyProbe(
-              captureStoreName: WorkLogRequestCapture.storeName,
-              expectedUserName: expectedUserName,
-            ),
-          );
+          final probe = await controller
+              .evaluateJavascript(
+                source: BossSessionScript.buildReadyProbe(
+                  captureStoreName: WorkLogRequestCapture.storeName,
+                  expectedUserName: expectedUserName,
+                ),
+              )
+              .before(deadline);
           final decoded = jsonDecode(probe?.toString() ?? '{}');
           if (decoded is Map) {
             if (decoded['ready'] == true) {
-              return _BossSessionProbe(controller: controller);
+              return _BossSessionProbe(
+                controller: controller,
+                userCode: decoded['userCode'] as String?,
+              );
             }
             if (decoded['reason'] != null) return const _BossSessionProbe();
             if (decoded['needsLogin'] == true &&
@@ -452,7 +545,18 @@ class BossSessionRunner {
 }
 
 class _BossSessionProbe {
-  const _BossSessionProbe({this.controller, this.needsLogin = false});
+  const _BossSessionProbe({
+    this.controller,
+    this.userCode,
+    this.needsLogin = false,
+  });
   final InAppWebViewController? controller;
+  final String? userCode;
   final bool needsLogin;
+}
+
+// 所有平台调用共用本次操作的剩余时限，前一阶段的耗时不额外延长下一阶段。
+extension _BossDeadline<T> on Future<T> {
+  Future<T> before(DateTime deadline) =>
+      timeout(deadline.difference(DateTime.now()));
 }

@@ -71,6 +71,5 @@ void main() {
       isTrue,
     );
     expect(script.contains('Password'), isFalse);
-    expect(script.contains('LoginID'), isFalse);
   });
 }

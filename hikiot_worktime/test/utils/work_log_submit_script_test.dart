@@ -308,7 +308,6 @@ void main() {
       expect(script.contains('PROJECTID'), isTrue);
       expect(script.contains('AUDITOR'), isTrue);
       expect(script.contains('Password'), isFalse);
-      expect(script.contains('LoginID'), isFalse);
     });
   });
 

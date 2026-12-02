@@ -30,7 +30,7 @@ class _SubmitService extends WorkLogSubmitService {
   }
 
   @override
-  Future<double?> queryExistingHours(String dateStr) {
+  Future<double?> queryExistingHours(String dateStr, {String? expectedUserId}) {
     queriedDates.add(dateStr);
     return query(dateStr);
   }
@@ -53,14 +53,24 @@ const _entry = WorkLogEntry(
   content: '完成测试',
 );
 
-Future<WorkLogSubmitResult> _submit(_SubmitService service) => service.submit(
-  entry: _entry,
-  actWork: '8.00',
-  constants: const {'projectId': 'PROJECT_1', 'auditor': 'USER_1'},
-);
+Future<WorkLogSubmitResult> _submit(_SubmitService service) async =>
+    service.submit(
+      identity: (
+        scope: (await StorageService().loadBossCredentialScope())!,
+        authRevision: await StorageService().loadAuthRevision(),
+        userId: 'person',
+      ),
+      entry: _entry,
+      actWork: '8.00',
+      constants: const {'projectId': 'PROJECT_1', 'auditor': 'USER_1'},
+    );
 
 void main() {
-  setUp(() => SharedPreferences.setMockInitialValues({}));
+  setUp(() async {
+    SharedPreferences.setMockInitialValues({});
+    await StorageService().saveToken('test');
+    await StorageService().saveTeamContext(teamNo: 'team', personNo: 'person');
+  });
 
   test('服务端已确认提交时，本地记录ID保存失败不改变结果且仍回读合计', () async {
     final service = _SubmitService(

@@ -8,7 +8,10 @@ import 'work_log_submit_script.dart';
 class WorkLogSavedCapture {
   WorkLogSavedCapture._();
 
-  static String build({required String captureStoreName}) =>
+  static String build({
+    required String captureStoreName,
+    required String expectedUserId,
+  }) =>
       '''
     (function() {
       ${BossSessionScript.sessionPreamble(captureStoreName: captureStoreName)}
@@ -35,6 +38,8 @@ class WorkLogSavedCapture {
             date.getUTCDate() !== d) return null;
         return match[1] + '-' + ('0' + m).slice(-2) + '-' + ('0' + d).slice(-2);
       }
+      var session = bossFindPara();
+      if (!session || session.UserID !== ${jsonEncode(expectedUserId)}) return JSON.stringify([]);
       var events = [], store = bossCaptured();
       for (var i = 0; i < store.length; i++) {
         var entry = store[i];
@@ -44,7 +49,7 @@ class WorkLogSavedCapture {
         if (entry.status !== 200 || !entry.body || !entry.response) continue;
         try {
           var request = JSON.parse(entry.body);
-          if (!request.para || request.para.ServiceUri !==
+          if (!request.para || request.para.UserID !== session.UserID || request.para.LoginID !== session.LoginID || request.para.ServiceUri !==
               ${jsonEncode(WorkLogSubmitScript.saveServiceUri)}) continue;
           var objectId = unwrap(entry.response);
           if (typeof objectId !== 'string' || objectId.indexOf('WORKLOG_') !== 0) continue;

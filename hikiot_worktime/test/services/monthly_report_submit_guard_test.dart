@@ -22,7 +22,10 @@ class _Submit extends WorkLogSubmitService {
   }
 
   @override
-  Future<double?> queryExistingHours(String dateStr) async => 10.4;
+  Future<double?> queryExistingHours(
+    String dateStr, {
+    String? expectedUserId,
+  }) async => 10.4;
 }
 
 const _entry = WorkLogEntry(
@@ -42,6 +45,18 @@ void main() {
   setUp(() async {
     fixture = MonthlyBalanceFixture();
     await fixture.seed();
+    await fixture.storage.saveToken('test');
+    await fixture.storage.saveTeamContext(
+      teamNo: 'test-team',
+      personNo: 'person',
+    );
+    await fixture.storage.saveBossHours(
+      '2026-09',
+      {},
+      refreshedAt: fixture.now,
+      expectedScope: await fixture.storage.loadBossCredentialScope(),
+      expectedAuthRevision: await fixture.storage.loadAuthRevision(),
+    );
     snapshot = await fixture.service.load(fixture.now);
     submit = _Submit(fixture.service);
   });
@@ -49,7 +64,12 @@ void main() {
   Future<WorkLogSubmitResult> send({
     String hours = '10.40',
     bool adopted = true,
-  }) => submit.submit(
+  }) async => submit.submit(
+    identity: (
+      scope: (await fixture.storage.loadBossCredentialScope())!,
+      authRevision: await fixture.storage.loadAuthRevision(),
+      userId: 'person',
+    ),
     entry: _entry,
     actWork: hours,
     constants: const {'projectId': 'PROJECT_test', 'auditor': 'USER_1'},

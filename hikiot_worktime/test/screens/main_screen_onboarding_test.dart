@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:hikiot_worktime/core/error/exceptions.dart';
 import 'package:hikiot_worktime/screens/daily_hours_screen.dart';
 import 'package:hikiot_worktime/screens/main_screen.dart';
@@ -95,6 +96,7 @@ void main() {
   setUp(() async {
     // 不存真实 token，日志页只能读取本地；主框架的考勤请求全部走假依赖。
     SharedPreferences.setMockInitialValues({});
+    FlutterSecureStorage.setMockInitialValues({});
     PlatformCapabilities.debugOverride =
         const PlatformCapabilitiesOverride.ios();
     await HapticUtils.setMode(HapticMode.off);

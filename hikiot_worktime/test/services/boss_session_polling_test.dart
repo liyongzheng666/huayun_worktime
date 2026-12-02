@@ -15,7 +15,9 @@ void main() {
     final storage = StorageService();
     await storage.saveToken('test-token');
     await storage.saveTeamContext(teamNo: 'team', personNo: 'person');
-    await BossCredentialsService(storage: storage).bindCurrentSession();
+    await BossCredentialsService(
+      storage: storage,
+    ).bindCurrentSession(userName: 'test-user');
     platform = _PollingPlatform();
     InAppWebViewPlatform.instance = platform;
   });

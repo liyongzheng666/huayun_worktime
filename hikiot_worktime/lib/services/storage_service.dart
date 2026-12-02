@@ -10,7 +10,7 @@ import '../utils/decimal_hours.dart';
 class _BossHoursChanges extends ChangeNotifier {
   String? lastMonth;
 
-  void changed(String month) {
+  void changed(String? month) {
     lastMonth = month;
     notifyListeners();
   }
@@ -260,6 +260,7 @@ class StorageService {
     if (revision != await loadAuthRevision()) {
       throw StateError('账号已变化，请重新加载身份');
     }
+    final previousIdentity = prefs.getString(_bossCredentialIdentityKey);
     await prefs.remove(_bossCredentialIdentityKey);
     await prefs.setString(StorageKeys.teamNo, teamNo);
     await prefs.setString(_legacyCurrentTeamNo, teamNo);
@@ -282,6 +283,9 @@ class StorageService {
           'scope': [teamNo, personNo],
         }),
       );
+    }
+    if (prefs.getString(_bossCredentialIdentityKey) != previousIdentity) {
+      _bossHoursChanges.changed(null);
     }
   }
 
@@ -373,6 +377,7 @@ class StorageService {
       _authRevisionKey,
       (prefs.getInt(_authRevisionKey) ?? 0) + 1,
     );
+    _bossHoursChanges.changed(null);
   }
 
   Future<void> clearAuthInfo() async {
@@ -751,6 +756,20 @@ class StorageService {
     await prefs.setString(StorageKeys.workLogObjectIds, jsonEncode(all));
   }
 
+  /// 原始业务 ID 不能证明账号归属。只接受当前会话创建或在网页确认过的记录。
+  Future<void> bindWorkLogOwner(String id, String scope, String userId) async {
+    final prefs = await SharedPreferences.getInstance();
+    final key = '${StorageKeys.workLogObjectIds}.owner.$id';
+    final owner = jsonEncode([scope, userId]);
+    if (!prefs.containsKey(key)) await prefs.setString(key, owner);
+  }
+
+  Future<bool> ownsWorkLog(String id, String scope, String userId) async {
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getString('${StorageKeys.workLogObjectIds}.owner.$id') ==
+        jsonEncode([scope, userId]);
+  }
+
   Future<void> saveBossLoginUserName(String userName) async {
     final prefs = await SharedPreferences.getInstance();
     final value = userName.trim();
@@ -842,7 +861,9 @@ class StorageService {
       day <= DateTime(month.year, month.month + 1, 0).day;
       day++
     ) {
-      final owner = owners['$monthKey-${day.toString().padLeft(2, '0')}'];
+      final date = '$monthKey-${day.toString().padLeft(2, '0')}';
+      if (!snapshot.knownDates.contains(date)) return null;
+      final owner = owners[date];
       if (owner == null || (result != null && result != owner)) return null;
       result = owner;
     }
@@ -1031,7 +1052,13 @@ class StorageService {
       await prefs.remove(
         StorageKeys.bossHoursRefreshedAtKey(date.substring(0, 7)),
       );
-      await _writeBossHoursOwners(prefs, date.substring(0, 7), [date], null);
+      // 可信的变更仅令旧合计过期，归属一致时可展示上次金额。
+      final month = date.substring(0, 7);
+      if (expectedScope == null ||
+          expectedAuthRevision == null ||
+          _readBossHoursOwners(prefs, month)[date] != expectedScope) {
+        await _writeBossHoursOwners(prefs, month, [date], null);
+      }
       if (wasConfirmed) _bossHoursChanges.changed(date.substring(0, 7));
     });
   }
@@ -1236,11 +1263,11 @@ class StorageService {
         final confirmedAt = DateTime.tryParse(
           prefs.getString(StorageKeys.bossHoursDateConfirmedAtKey(date)) ?? '',
         );
-        if (confirmedAt == null) continue;
-        knownDates.add(date);
         if (expectedScope != null && owners[date] == expectedScope) {
           ownedDates.add(date);
         }
+        if (confirmedAt == null) continue;
+        knownDates.add(date);
         final age = moment.difference(confirmedAt);
         if (!age.isNegative && age < maxAge) confirmedDates.add(date);
       }
@@ -1253,6 +1280,65 @@ class StorageService {
       consistent: revision == _bossHoursRevision && _bossWriteTail == null,
       revision: revision,
       ownedDates: Set.unmodifiable(ownedDates),
+    );
+  }
+
+  /// 展示数据只使用当前账号已归属的金额、证明及日报索引。
+  Future<
+    ({
+      String? scope,
+      Map<String, double> hours,
+      Set<String> confirmed,
+      Map<String, String> records,
+      bool valid,
+      bool consistent,
+    })
+  >
+  loadBossMonthDisplay(String month) async {
+    final revision = await loadAuthRevision();
+    final scope = await loadBossCredentialScope();
+    final snapshot = await loadBossMonthSnapshot(month, expectedScope: scope);
+    final records = <String, String>{};
+    if (scope != null) {
+      final prefs = await SharedPreferences.getInstance();
+      final ids = await loadWorkLogObjectIds();
+      for (final entry in ids.entries) {
+        if (!entry.key.startsWith('$month-')) continue;
+        final raw = prefs.getString(
+          '${StorageKeys.workLogObjectIds}.owner.${entry.value}',
+        );
+        if (raw == null) continue;
+        try {
+          final owner = jsonDecode(raw);
+          if (owner is List &&
+              owner.length == 2 &&
+              owner.first == scope &&
+              owner.last is String &&
+              (owner.last as String).isNotEmpty) {
+            records[entry.key] = entry.value;
+          }
+        } on FormatException {
+          // 旧索引没有可信归属时，等用户在网页重新核对。
+        }
+      }
+    }
+    final consistent =
+        scope == await loadBossCredentialScope() &&
+        revision == await loadAuthRevision() &&
+        snapshot.consistent &&
+        snapshot.revision == _bossHoursRevision;
+    return (
+      scope: scope,
+      valid: snapshot.isValid,
+      consistent: consistent,
+      hours: {
+        for (final date in snapshot.ownedDates)
+          if (snapshot.hours.containsKey(date) ||
+              snapshot.knownDates.contains(date))
+            date: snapshot.hours[date] ?? 0,
+      },
+      confirmed: snapshot.confirmedDates.intersection(snapshot.ownedDates),
+      records: records,
     );
   }
 

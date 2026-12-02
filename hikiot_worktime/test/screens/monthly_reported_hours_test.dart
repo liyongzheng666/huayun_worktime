@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 import 'package:hikiot_worktime/core/constants/storage_keys.dart';
@@ -66,7 +67,10 @@ class _Submit extends WorkLogSubmitService {
   }
 
   @override
-  Future<double?> queryExistingHours(String date) async {
+  Future<double?> queryExistingHours(
+    String date, {
+    String? expectedUserId,
+  }) async {
     reads.add(date);
     return 7.25;
   }
@@ -74,6 +78,8 @@ class _Submit extends WorkLogSubmitService {
 
 void main() {
   final storage = StorageService();
+  late String scope;
+  late int revision;
   late String month;
   late String date;
   late GlobalKey<MonthlyCalendarScreenState> screenKey;
@@ -83,10 +89,20 @@ void main() {
     PlatformCapabilities.debugOverride =
         const PlatformCapabilitiesOverride.android();
     await HapticUtils.setMode(HapticMode.off);
+    FlutterSecureStorage.setMockInitialValues({});
+    await storage.saveToken('test');
+    await storage.saveTeamContext(teamNo: 'test-team', personNo: 'person');
+    scope = (await storage.loadBossCredentialScope())!;
+    revision = await storage.loadAuthRevision();
     month = DateHelper.formatMonth(DateTime.now());
     date = '$month-01';
     screenKey = GlobalKey<MonthlyCalendarScreenState>();
-    await storage.saveBossHours(month, {date: 6.5});
+    await storage.saveBossHours(
+      month,
+      {date: 6.5},
+      expectedScope: scope,
+      expectedAuthRevision: revision,
+    );
   });
   tearDown(() => PlatformCapabilities.debugOverride = null);
 
@@ -118,7 +134,12 @@ void main() {
 
   testWidgets('安卓其他页面更新日报合计后，月历无需网络或手动刷新即可读到新值', (tester) async {
     await open(tester);
-    await storage.saveBossHoursForDate(date, 7.25);
+    await storage.saveBossHoursForDate(
+      date,
+      7.25,
+      expectedScope: scope,
+      expectedAuthRevision: revision,
+    );
     await tester.pumpAndSettle();
     await detail(tester);
     expect(find.textContaining('BOSS 已填 7.25h'), findsOneWidget);
@@ -130,7 +151,12 @@ void main() {
     await open(tester);
     await detail(tester);
     expect(find.textContaining('BOSS 已填 6.50h'), findsOneWidget);
-    await storage.saveBossHoursForDate(date, 7.25);
+    await storage.saveBossHoursForDate(
+      date,
+      7.25,
+      expectedScope: scope,
+      expectedAuthRevision: revision,
+    );
     await tester.pumpAndSettle();
     expect(find.textContaining('BOSS 已填 7.25h'), findsOneWidget);
     expect(find.textContaining('BOSS 已填 6.50h'), findsNothing);
@@ -139,7 +165,12 @@ void main() {
 
   testWidgets('整月缓存仍新鲜时切回月度页也必须采用新日报合计', (tester) async {
     await open(tester);
-    await storage.saveBossHours(month, {date: 7.25});
+    await storage.saveBossHours(
+      month,
+      {date: 7.25},
+      expectedScope: scope,
+      expectedAuthRevision: revision,
+    );
     await screenKey.currentState!.refreshFromStorage();
     await tester.pumpAndSettle();
     await detail(tester);
@@ -150,7 +181,11 @@ void main() {
   testWidgets('保存后合计尚未确认时保留上次值并标明待确认', (tester) async {
     await open(tester);
     await detail(tester);
-    await storage.markBossHoursDateChanged(date);
+    await storage.markBossHoursDateChanged(
+      date,
+      expectedScope: scope,
+      expectedAuthRevision: revision,
+    );
     await tester.pumpAndSettle();
     expect(find.text('上次 BOSS 已填 6.50h，当前待确认'), findsOneWidget);
   });
@@ -215,7 +250,12 @@ void main() {
   testWidgets('确认当日未填报时显示未填报，不把零当成已填金额', (tester) async {
     await open(tester);
     await detail(tester);
-    await storage.saveBossHoursForDate(date, 0);
+    await storage.saveBossHoursForDate(
+      date,
+      0,
+      expectedScope: scope,
+      expectedAuthRevision: revision,
+    );
     await tester.pumpAndSettle();
     expect(
       find.descendant(
@@ -230,7 +270,12 @@ void main() {
 
   testWidgets('完整月查询确认无该日记录时显示未填报，不补出已填0.00h', (tester) async {
     await open(tester);
-    await storage.saveBossHours(month, {});
+    await storage.saveBossHours(
+      month,
+      {},
+      expectedScope: scope,
+      expectedAuthRevision: revision,
+    );
     await tester.pumpAndSettle();
     await detail(tester);
     expect(
@@ -244,10 +289,16 @@ void main() {
   });
 
   testWidgets('零合计新增历史记录ID后，已打开详情改为核对记录而非未填报', (tester) async {
-    await storage.saveBossHoursForDate(date, 0);
+    await storage.saveBossHoursForDate(
+      date,
+      0,
+      expectedScope: scope,
+      expectedAuthRevision: revision,
+    );
     await open(tester);
     await detail(tester);
     expect(find.text('BOSS 未填报'), findsOneWidget);
+    await storage.bindWorkLogOwner('WORKLOG_history', scope, 'USER_fixture');
     await storage.saveWorkLogObjectId(date, 'WORKLOG_history');
     await screenKey.currentState!.refreshFromStorage();
     await tester.pumpAndSettle();
@@ -256,10 +307,30 @@ void main() {
     expect(find.textContaining('BOSS 已填 0.00h'), findsNothing);
   });
 
+  testWidgets('打开详情时切账号立即隐藏原工时及记录，即使缓存损坏', (tester) async {
+    await storage.bindWorkLogOwner('WORKLOG_previous', scope, 'USER_A');
+    await storage.saveWorkLogObjectId(date, 'WORKLOG_previous');
+    await open(tester);
+    await detail(tester);
+    expect(find.textContaining('BOSS 已填 6.50h'), findsOneWidget);
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(StorageKeys.bossHoursKey(month), 'broken-json');
+    await storage.saveTeamContext(
+      teamNo: 'test-team',
+      personNo: 'other-person',
+    );
+    await tester.pumpAndSettle();
+    expect(find.textContaining('6.50h'), findsNothing);
+    expect(find.text('已有日报记录，工时待核对'), findsNothing);
+    expect(find.textContaining('待确认'), findsWidgets);
+  });
+
   testWidgets('过期的零合计只显示待确认，不显示已填零或未填报', (tester) async {
     await storage.saveBossHoursForDate(
       date,
       0,
+      expectedScope: scope,
+      expectedAuthRevision: revision,
       refreshedAt: DateTime.now().subtract(const Duration(days: 1)),
     );
     await open(tester);
@@ -336,8 +407,15 @@ void main() {
     );
     await tester.pumpAndSettle();
     final queriesBefore = (dayQueries, monthQueries);
+    await storage.saveToken('test');
+    await storage.saveTeamContext(teamNo: 'test-team', personNo: 'person');
     final service = _Submit();
     final result = await service.submit(
+      identity: (
+        scope: (await storage.loadBossCredentialScope())!,
+        authRevision: await storage.loadAuthRevision(),
+        userId: 'person',
+      ),
       entry: WorkLogEntry(
         date: date,
         projectName: '测试项目',
@@ -383,7 +461,12 @@ void main() {
     expect((await storage.loadBossHours(month))[date], 7.25);
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox.shrink());
-    await storage.saveBossHoursForDate(date, 9);
+    await storage.saveBossHoursForDate(
+      date,
+      9,
+      expectedScope: scope,
+      expectedAuthRevision: revision,
+    );
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
   });

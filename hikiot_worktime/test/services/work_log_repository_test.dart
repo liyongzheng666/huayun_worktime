@@ -145,7 +145,17 @@ void main() {
   });
 
   group('周条概览 loadWeek', () {
-    test('旧缓存保留工时参考，但零工时和正数都不确认提交状态', () async {
+    late String scope;
+    late int revision;
+    setUp(() async {
+      final storage = StorageService();
+      await storage.saveToken('fixture');
+      await storage.saveTeamContext(teamNo: 'team-1', personNo: 'A');
+      scope = (await storage.loadBossCredentialScope())!;
+      revision = await storage.loadAuthRevision();
+    });
+
+    test('无归属的旧缓存隐藏金额和确认状态', () async {
       SharedPreferences.setMockInitialValues({
         StorageKeys.bossHoursKey('2026-09'): jsonEncode({
           '2026-09-07': 0,
@@ -155,8 +165,8 @@ void main() {
             .toIso8601String(),
       });
       final week = await buildRepository().loadWeek(DateTime(2026, 9, 7));
-      expect(week[0].bossHours, 0);
-      expect(week[1].bossHours, 8);
+      expect(week[0].bossHours, isNull);
+      expect(week[1].bossHours, isNull);
       expect(week.every((day) => !day.bossSynced && !day.isSubmitted), isTrue);
     });
 
@@ -165,6 +175,8 @@ void main() {
       await storage.saveBossHours(
         '2026-09',
         {'2026-09-07': 8},
+        expectedScope: scope,
+        expectedAuthRevision: revision,
         refreshedAt: DateTime.now().subtract(const Duration(minutes: 16)),
       );
       final repo = WorkLogRepository(storage: storage);
@@ -172,7 +184,12 @@ void main() {
       expect(oldWeek.first.bossHours, 8);
       expect(oldWeek.first.bossSynced, isFalse);
       expect(oldWeek.first.isSubmitted, isFalse);
-      await storage.saveBossHoursForDate('2026-09-07', 8);
+      await storage.saveBossHoursForDate(
+        '2026-09-07',
+        8,
+        expectedScope: scope,
+        expectedAuthRevision: revision,
+      );
       final refreshed = await repo.loadWeek(DateTime(2026, 9, 7));
       expect(refreshed.first.isSubmitted, isTrue);
       expect(refreshed[1].bossSynced, isFalse);
@@ -255,7 +272,12 @@ void main() {
         loadWorkHours: (_) async => const WorkLogHours(),
       );
       await repository.importFromCsv(csv);
-      await storage.saveBossHours('2026-08', {'2026-08-04': 8.0});
+      await storage.saveBossHours(
+        '2026-08',
+        {'2026-08-04': 8.0},
+        expectedScope: scope,
+        expectedAuthRevision: revision,
+      );
 
       final week = await repository.loadWeek(saturday);
       final byDate = {for (final d in week) d.dateStr: d};
@@ -271,7 +293,12 @@ void main() {
 
     test('BOSS 工时为 0 或未同步都不算已提交', () async {
       final storage = StorageService();
-      await storage.saveBossHours('2026-08', {'2026-08-04': 0.0});
+      await storage.saveBossHours(
+        '2026-08',
+        {'2026-08-04': 0.0},
+        expectedScope: scope,
+        expectedAuthRevision: revision,
+      );
 
       final week = await WorkLogRepository(
         storage: storage,
@@ -298,7 +325,12 @@ void main() {
 
     test('只查询单日时，周条不会把其他未知日期误报未提交', () async {
       final storage = StorageService();
-      await storage.saveBossHoursForDate('2026-08-04', 0);
+      await storage.saveBossHoursForDate(
+        '2026-08-04',
+        0,
+        expectedScope: scope,
+        expectedAuthRevision: revision,
+      );
       final week = await WorkLogRepository(storage: storage).loadWeek(saturday);
       final byDate = {for (final day in week) day.dateStr: day};
       expect(byDate['2026-08-04']!.bossSynced, isTrue);
@@ -309,7 +341,12 @@ void main() {
 
     test('同步过的月份即使当天没填，也算已同步', () async {
       final storage = StorageService();
-      await storage.saveBossHours('2026-08', {'2026-08-04': 8.0});
+      await storage.saveBossHours(
+        '2026-08',
+        {'2026-08-04': 8.0},
+        expectedScope: scope,
+        expectedAuthRevision: revision,
+      );
 
       final week = await WorkLogRepository(
         storage: storage,
@@ -321,6 +358,44 @@ void main() {
       // 8-06 没填，但所属月份确实同步过，因此「未提交」是可信结论
       expect(byDate['2026-08-06']!.bossSynced, isTrue);
       expect(byDate['2026-08-06']!.isSubmitted, isFalse);
+    });
+
+    test('周条与日详情使用同一手工覆盖工时', () async {
+      final storage = StorageService();
+      await storage.saveMonthlyData('team-1', '2026-08', {
+        '2026-08-04': {'hours': 8},
+      });
+      await storage.saveCalendarMarks('team-1', {
+        '2026-08-04': {'hours': 6, 'isManual': true},
+      });
+      final repo = WorkLogRepository(storage: storage);
+      final day = (await repo.loadWeek(saturday))[1];
+      expect(day.hours, 6);
+      final local = await repo.loadLocalSnapshot(day.date);
+      expect(day.hours, local.draft.hours.hours);
+    });
+
+    test('损坏缓存及其他员工的确认记录都显示未知', () async {
+      final storage = StorageService();
+      final repo = WorkLogRepository(storage: storage);
+      Future<void> save() => storage.saveBossHoursForDate(
+        '2026-08-04',
+        8,
+        expectedScope: scope,
+        expectedAuthRevision: revision,
+      );
+      await save();
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(StorageKeys.bossHoursKey('2026-08'), '{');
+      final damaged = (await repo.loadWeek(saturday))[1];
+      expect(damaged.bossHours, isNull);
+      expect(damaged.bossSynced, isFalse);
+      await save();
+      expect((await repo.loadWeek(saturday))[1].isSubmitted, isTrue);
+      await storage.saveTeamContext(teamNo: 'team-1', personNo: 'B');
+      final other = (await repo.loadWeek(saturday))[1];
+      expect(other.bossHours, isNull);
+      expect(other.bossSynced, isFalse);
     });
 
     test('跨月的那一周会读取两个月的缓存', () async {

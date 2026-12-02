@@ -418,7 +418,16 @@ class MonthlyAttendanceRepository {
     }
 
     final apiResponse = await _loadDailyAttendance(dateStr, personNo);
+    if (apiResponse?['dailyDetail'] is! Map<String, dynamic>) {
+      return MonthlyAttendanceUpdateResult(
+        monthlyData: monthData,
+        updatedCount: 0,
+        holidayPlan: await _loadHolidayPlan(selectedMonth),
+      );
+    }
     final attendance = AttendanceParser.parseFromResponse(apiResponse);
+    row['isLate'] = attendance.isLate;
+    row['isEarlyLeave'] = attendance.isEarlyLeave;
     row['hours'] = attendance.hours;
     row['apiHours'] = attendance.hours;
     row['checkIn'] = attendance.checkIn;

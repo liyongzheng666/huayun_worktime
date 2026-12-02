@@ -36,68 +36,9 @@ class BossSessionScript {
       (function() {
         ${sessionPreamble(captureStoreName: captureStoreName)}
         var expectedUserName = ${jsonEncode(expectedUserName)};
-        var store = bossCaptured();
-        var result = { ready: false, phase: 'pageLoading', needsLogin: false };
-        function hasVisibleLoginForm(win) {
-          var node = win.document.getElementById('txtUserName');
-          var container = win.document.getElementById('PageContainer');
-          var pageName = container && container.getAttribute
-            ? container.getAttribute('pagepagename') : null;
-          var loginPage = (win.AppSets && win.AppSets.LoginPage) || 'Login';
-          // 二维码登录也会隐藏账号框；只有页面确实已切到业务页才忽略残留框。
-          if (pageName === loginPage || pageName === 'MobileLogin') return true;
-          while (node) {
-            var style = win.getComputedStyle ? win.getComputedStyle(node) : node.style;
-            if (node.hidden || (style &&
-                (style.display === 'none' || style.visibility === 'hidden'))) {
-              return !pageName;
-            }
-            node = node.parentElement;
-          }
-          return !!win.document.getElementById('txtUserName');
-        }
-        function walk(win) {
-          try {
-            var state = win.__bossNativeLogin;
-            if (state) {
-              result.phase = state.phase;
-              if (state.reason) {
-                result.reason = state.reason;
-                return;
-              }
-            }
-            if ((!state || !state.requested) && hasVisibleLoginForm(win)) {
-              result.needsLogin = true;
-            }
-            var security = win.HoteamUI && win.HoteamUI.Security;
-            var current = security && security.LoginPara;
-            // GetLoginUser 会提前产生 UserID；失效 Cookie 也会留下旧 LoginID。
-            // 登录表单仍可见时必须等真实认证回调完成，不能当成有效会话。
-            var authenticated = state && state.phase === 'businessSession';
-            if (current && current.UserID && current.LoginID &&
-                (!hasVisibleLoginForm(win) || authenticated)) {
-              for (var i = store.length - 1; i >= 0; i--) {
-                try {
-                  var para = JSON.parse(store[i].body).para;
-                  if (para && para.UserID === current.UserID &&
-                      para.LoginID === current.LoginID) {
-                    if (expectedUserName !== null &&
-                        String(current.UserCode || '').trim() !== expectedUserName) {
-                      result.reason = 'differentUser';
-                    } else {
-                      result.ready = true;
-                    }
-                    return;
-                  }
-                } catch (e) {}
-              }
-            }
-            for (var j = 0; j < win.frames.length && !result.ready; j++) {
-              walk(win.frames[j]);
-            }
-          } catch (e) {}
-        }
-        walk(window);
+        var result = bossSession(expectedUserName);
+        if (result.para) result.userCode = String(result.para.UserCode || '');
+        delete result.para;
         return JSON.stringify(result);
       })();
     ''';
@@ -107,7 +48,7 @@ class BossSessionScript {
   ///
   /// 提供两个函数：
   /// - `bossCaptured()` → 所有同源 frame 的抓包记录，按抓取时间升序（最新在末尾）
-  /// - `bossFindPara()` → 最近一条带 `UserID` 的 para，找不到返回 null
+  /// - `bossFindPara()` → 已认证页面与业务请求匹配的 para，找不到返回 null
   ///
   /// 与 [callPreamble] 分开是有意的：只读抓包的脚本（会话探测、提取常量）
   /// 不该夹带一个它永远不会用到的 XHR 发送函数，
@@ -145,23 +86,77 @@ class BossSessionScript {
         return out;
       }
 
-      // —— 取会话上下文 ——
-      //
-      // 只用 UserID 判断：ServiceUri 是我们自己要设进去的值，
-      // 拿它当筛选条件是逻辑错误。登录后首页自动发的
-      // CheckUserUnReadMessage / GetIntervals 都不带 ServiceUri，
-      // 但 para 是完整的——要求它会让刚登录时取不到会话。
-      function bossFindPara() {
+      function bossSession(expectedUserName) {
         var store = bossCaptured();
-        for (var i = store.length - 1; i >= 0; i--) {
-          var entry = store[i];
-          if (!entry || !entry.body) continue;
+        var result = { ready: false, phase: 'pageLoading', needsLogin: false };
+        function hasVisibleLoginForm(win) {
+          if (!win.document) return false;
+          var node = win.document.getElementById('txtUserName');
+          var container = win.document.getElementById('PageContainer');
+          var pageName = container && container.getAttribute
+            ? container.getAttribute('pagepagename') : null;
+          var loginPage = (win.AppSets && win.AppSets.LoginPage) || 'Login';
+          // 二维码登录也会隐藏账号框；只有页面确实已切到业务页才忽略残留框。
+          if (pageName === loginPage || pageName === 'MobileLogin') return true;
+          while (node) {
+            var style = win.getComputedStyle ? win.getComputedStyle(node) : node.style;
+            if (node.hidden || (style &&
+                (style.display === 'none' || style.visibility === 'hidden'))) {
+              return !pageName;
+            }
+            node = node.parentElement;
+          }
+          return !!win.document.getElementById('txtUserName');
+        }
+        function walk(win) {
           try {
-            var parsed = JSON.parse(entry.body);
-            if (parsed && parsed.para && parsed.para.UserID) return parsed.para;
+            var state = win.__bossNativeLogin;
+            if (state) {
+              result.phase = state.phase;
+              if (state.reason) {
+                result.reason = state.reason;
+                return;
+              }
+            }
+            if (hasVisibleLoginForm(win) && !(state && state.phase === 'businessSession')) {
+              result.needsLogin = !state || !state.requested;
+              return;
+            }
+            var security = win.HoteamUI && win.HoteamUI.Security;
+            var current = security && security.LoginPara;
+            // GetLoginUser 会提前产生 UserID；失效 Cookie 也会留下旧 LoginID。
+            // 登录表单仍可见时必须等真实认证回调完成，不能当成有效会话。
+            var authenticated = state && state.phase === 'businessSession';
+            if (current && current.UserID && current.LoginID &&
+                (!hasVisibleLoginForm(win) || authenticated)) {
+              for (var i = store.length - 1; i >= 0; i--) {
+                try {
+                  var para = JSON.parse(store[i].body).para;
+                  if (para && para.UserID === current.UserID &&
+                      para.LoginID === current.LoginID) {
+                    if (expectedUserName !== null &&
+                        String(current.UserCode || '').trim() !== expectedUserName) {
+                      result.reason = 'differentUser';
+                    } else {
+                      result.ready = true;
+                      result.para = Object.assign({}, para, current);
+                    }
+                    return;
+                  }
+                } catch (e) {}
+              }
+            }
+            for (var j = 0; j < win.frames.length && !result.ready; j++) {
+              walk(win.frames[j]);
+            }
           } catch (e) {}
         }
-        return null;
+        walk(window);
+        return result;
+      }
+
+      function bossFindPara() {
+        return bossSession(null).para || null;
       }
     ''';
   }

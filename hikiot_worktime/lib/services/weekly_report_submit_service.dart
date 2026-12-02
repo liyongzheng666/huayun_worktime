@@ -12,6 +12,15 @@ class WeeklyReportSubmitOutcome {
     this.message,
   });
 
+  factory WeeklyReportSubmitOutcome.notStarted(
+    Iterable<String> dates,
+    String message,
+  ) => WeeklyReportSubmitOutcome._(
+    attempted: const {},
+    unattemptedDates: List.unmodifiable(dates),
+    message: message,
+  );
+
   final Map<String, WorkLogSubmitResult> attempted;
   final List<String> unattemptedDates;
   final String? message;
@@ -32,6 +41,8 @@ class WeeklyReportSubmitService {
     required List<WeeklyReportRow> rows,
     required Map<String, Map<String, String>> constantsByProject,
     required Future<bool> Function(List<String> completedDates) canSubmit,
+    bool Function()? isActive,
+    void Function(WeeklyReportSubmitOutcome)? onProgress,
     required Future<WorkLogSubmitResult> Function(
       WorkLogEntry entry,
       String actWork,
@@ -71,8 +82,11 @@ class WeeklyReportSubmitService {
       configurations[entry.projectName] = Map.unmodifiable(constants);
     }
 
+    const interrupted = '周日报已中断，请先核对已尝试日期的 BOSS 记录';
     for (var index = 0; index < ordered.length; index++) {
       final entry = ordered[index].entry;
+      onProgress?.call(finish(index, message: interrupted));
+      if (isActive?.call() == false) return finish(index, message: interrupted);
       try {
         if (!await canSubmit(List.unmodifiable(completed))) {
           return finish(index, message: '填报数据或会话已变化，请重新核对方案');
@@ -81,6 +95,12 @@ class WeeklyReportSubmitService {
         return finish(index, message: '未能确认填报数据，请重新核对方案');
       }
 
+      if (isActive?.call() == false) return finish(index, message: interrupted);
+      // 进入单日链路后即按待确认记录，外层超时也能交付不可变快照。
+      attempted[entry.date] = const WorkLogSubmitResult(
+        status: WorkLogSubmitStatus.deferred,
+      );
+      onProgress?.call(finish(index + 1, message: interrupted));
       WorkLogSubmitResult result;
       try {
         result = await submitRow(

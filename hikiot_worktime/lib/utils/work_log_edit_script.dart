@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'boss_session_script.dart';
 import 'work_log_constants_scanner.dart';
 import 'work_log_submit_script.dart';
+import 'work_log_history_lookup.dart';
 
 /// BOSS 中一条已提交日志。
 ///
@@ -25,18 +26,29 @@ class BossWorkLogRecord {
       value is num ? value.toDouble() : double.tryParse('${value ?? ''}');
 }
 
-enum WorkLogUpdateStatus { updated, deferred, failed }
+enum WorkLogUpdateStatus { updated, readbackDiffers, deferred, failed }
 
 class WorkLogUpdateResult {
-  const WorkLogUpdateResult({required this.status, this.message, this.hours});
+  const WorkLogUpdateResult({
+    required this.status,
+    this.message,
+    this.hours,
+    this.readback,
+  });
 
+  final Map<String, dynamic>? readback;
   final WorkLogUpdateStatus status;
   final String? message;
   final double? hours;
 }
 
 class BossWorkLogReference {
-  const BossWorkLogReference({required this.date, required this.objectId});
+  const BossWorkLogReference({
+    required this.date,
+    required this.objectId,
+    this.userId,
+  });
+  final String? userId;
 
   final String date;
   final String objectId;
@@ -52,6 +64,7 @@ class WorkLogEditScript {
   WorkLogEditScript._();
 
   static String buildFetch({
+    String? expectedUserId,
     required String objectId,
     required String captureStoreName,
   }) {
@@ -62,7 +75,7 @@ class WorkLogEditScript {
 
         var OBJECT_ID = ${jsonEncode(objectId)};
         var para = bossFindPara();
-        if (!para) return ${BossSessionScript.noSessionResult};
+        if (!para || (${jsonEncode(expectedUserId)} !== null && para.UserID !== ${jsonEncode(expectedUserId)})) return ${BossSessionScript.noSessionResult};
 
         var res = bossCall(
           para,
@@ -91,11 +104,15 @@ class WorkLogEditScript {
   ///
   /// 用户在 BOSS 页面点开历史日志后，页面会调用 `GetObjectData`。这里只返回
   /// 两个业务索引，不导出对象内容，更不会碰会话字段。
-  static String buildDiscoverCaptured({required String captureStoreName}) {
+  static String buildDiscoverCaptured({
+    String? expectedUserName,
+    required String captureStoreName,
+  }) {
     return '''
       (function() {
         ${BossSessionScript.sessionPreamble(captureStoreName: captureStoreName)}
 
+        ${BossSessionScript.gridPreamble()}
         function unwrapObject(text) {
           var value = text;
           for (var depth = 0; depth < 6; depth++) {
@@ -112,24 +129,42 @@ class WorkLogEditScript {
           return value && typeof value === 'object' ? value : null;
         }
 
+        var para = bossSession(${jsonEncode(expectedUserName)}).para;
+        if (!para) return ${BossSessionScript.noSessionResult};
         var store = bossCaptured();
+        // 审批页也能打开他人的日志；同一登录会话的「我的工作日志」列表必须包含该记录。
+        var owned = new Set();
+        for (var item of store) {
+          try {
+            var envelope = JSON.parse(item.body).para;
+            if (item.status !== 200 || envelope.UserID !== para.UserID ||
+                envelope.LoginID !== para.LoginID ||
+                envelope.ServiceUri !== ${jsonEncode(WorkLogHistoryLookup.serviceUri)}) continue;
+            var grid = unwrapGrid(item.response);
+            if (!grid) continue;
+            for (var row of grid.Rows) {
+              var id = pickId(rowMap(row), 'EID', 'WORKLOG_');
+              if (id) owned.add(id);
+            }
+          } catch (e) {}
+        }
         for (var i = store.length - 1; i >= 0; i--) {
           var entry = store[i];
-          if (!entry || !entry.body || !entry.response) continue;
+          if (!entry || entry.status !== 200 || !entry.body || !entry.response) continue;
           try {
             var outer = JSON.parse(entry.body);
-            if (!outer.para ||
+            if (!outer.para || outer.para.UserID !== para.UserID || outer.para.LoginID !== para.LoginID ||
                 outer.para.ServiceUri !== ${jsonEncode(WorkLogConstantsScanner.objectServiceUri)}) {
               continue;
             }
             var data = unwrapObject(entry.response);
             var objectId = String((data && data.EID) || '');
             var date = String((data && data.LOGDATE_DisplayValue) || '');
-            if (objectId.indexOf('WORKLOG_') !== 0 ||
+            if (!owned.has(objectId) || objectId.indexOf('WORKLOG_') !== 0 ||
                 !/^\\d{4}-\\d{2}-\\d{2}\$/.test(date)) {
               continue;
             }
-            return JSON.stringify({ ok: true, objectId: objectId, date: date });
+            return JSON.stringify({ ok: true, objectId: objectId, date: date, userId: para.UserID });
           } catch (e) {}
         }
         return JSON.stringify({ ok: false, reason: 'notFound' });
@@ -147,7 +182,11 @@ class WorkLogEditScript {
           !RegExp(r'^\d{4}-\d{2}-\d{2}$').hasMatch(date)) {
         return null;
       }
-      return BossWorkLogReference(date: date, objectId: objectId);
+      return BossWorkLogReference(
+        date: date,
+        objectId: objectId,
+        userId: decoded['userId'] as String?,
+      );
     } catch (_) {
       return null;
     }
@@ -199,6 +238,7 @@ class WorkLogEditScript {
 
   static String buildUpdate({
     required Map<String, dynamic> workLogData,
+    String? expectedUserId,
     required String captureStoreName,
   }) {
     final dataJson = jsonEncode(jsonEncode(workLogData));
@@ -218,7 +258,7 @@ class WorkLogEditScript {
         var EXPECTED_CONTENT = ${jsonEncode(expectedContent)};
         var EXPECTED_HOURS = ${jsonEncode(expectedHours)};
         var para = bossFindPara();
-        if (!para) return ${BossSessionScript.noSessionResult};
+        if (!para || (${jsonEncode(expectedUserId)} !== null && para.UserID !== ${jsonEncode(expectedUserId)})) return ${BossSessionScript.noSessionResult};
 
         function fetchCurrent() {
           var result = bossCall(
@@ -237,10 +277,17 @@ class WorkLogEditScript {
           return { ok: true, data: data };
         }
 
+        function hoursOf(data) {
+          var value = data.ACTWORK;
+          if (typeof value !== 'number' && typeof value !== 'string') return NaN;
+          if (String(value).trim() === '') return NaN;
+          return Number(value);
+        }
+
         function matchesExpected(data) {
-          return String(data.ENAME || '') === EXPECTED_TITLE &&
-            String(data.LOGCONTENT || '') === EXPECTED_CONTENT &&
-            parseFloat(data.ACTWORK) === parseFloat(EXPECTED_HOURS);
+          return data.ENAME === EXPECTED_TITLE &&
+            data.LOGCONTENT === EXPECTED_CONTENT &&
+            hoursOf(data) === Number(EXPECTED_HOURS);
         }
 
         // 更新前先确认原对象仍存在。缺少这一步时，错误 ID 有可能被保存接口
@@ -267,27 +314,30 @@ class WorkLogEditScript {
         // 不依赖保存响应判断：网络中断时服务端可能已经处理，重新读取原 ID
         // 并逐项比对才是最终事实，也能证明更新没有变成另一条新记录。
         var after = fetchCurrent();
-        if (after.ok && matchesExpected(after.data)) {
-          return JSON.stringify({
-            ok: true,
-            objectId: OBJECT_ID,
-            hours: parseFloat(after.data.ACTWORK)
-          });
-        }
-        if (!after.ok) {
+        if (!after.ok || typeof after.data.ENAME !== 'string' ||
+            typeof after.data.LOGCONTENT !== 'string' ||
+            !Number.isFinite(hoursOf(after.data))) {
           return JSON.stringify({
             ok: false,
             deferred: true,
             reason: 'updateResultUnknown',
             cause: saved.reason || after.cause,
-            message: '网络通信不稳定，修改结果暂时无法确认，请勿立即重试'
+            message: '无法完整读取保存后的日志，修改结果待确认，请勿立即重试'
           });
         }
+        var data = after.data;
+        var matches = matchesExpected(data);
+        var unchanged = data.ENAME === before.data.ENAME &&
+          data.LOGCONTENT === before.data.LOGCONTENT &&
+          hoursOf(data) === hoursOf(before.data);
         return JSON.stringify({
-          ok: false,
-          failed: true,
-          reason: saved.reason || 'notUpdated',
-          message: 'BOSS 未保存本次修改，原日志内容没有变化'
+          ok: matches,
+          readbackDiffers: !matches,
+          hours: hoursOf(data),
+          readback: { ENAME: data.ENAME, LOGCONTENT: data.LOGCONTENT, ACTWORK: data.ACTWORK },
+          message: matches ? null : (unchanged
+            ? '当前回读值与修改前相同'
+            : '当前回读值与本次输入不同')
         });
       })();
     ''';
@@ -300,9 +350,17 @@ class WorkLogEditScript {
         return const WorkLogUpdateResult(status: WorkLogUpdateStatus.deferred);
       }
       final hours = BossWorkLogRecord._toDouble(decoded['hours']);
-      if (decoded['ok'] == true) {
+      final differs = decoded['readbackDiffers'] == true;
+      final fields = decoded['readback'];
+      if (differs && (fields is! Map || hours == null || !hours.isFinite)) {
+        return const WorkLogUpdateResult(status: WorkLogUpdateStatus.deferred);
+      }
+      if (decoded['ok'] == true || differs) {
         return WorkLogUpdateResult(
-          status: WorkLogUpdateStatus.updated,
+          status: differs
+              ? WorkLogUpdateStatus.readbackDiffers
+              : WorkLogUpdateStatus.updated,
+          readback: fields is Map ? Map<String, dynamic>.from(fields) : null,
           message: decoded['message']?.toString(),
           hours: hours,
         );

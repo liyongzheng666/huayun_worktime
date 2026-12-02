@@ -137,7 +137,6 @@ void main() {
 
     test('不涉及任何凭据字段', () {
       expect(script.contains('Password'), isFalse);
-      expect(script.contains('LoginID'), isFalse);
     });
 
     test('找不到时返回可操作的中文提示', () {

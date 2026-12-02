@@ -148,14 +148,29 @@ class BossCredentialsService {
     return true;
   }
 
-  Future<void> bindCurrentSession({String? expectedScope}) async {
+  Future<void> bindCurrentSession({
+    String? expectedScope,
+    String? userName,
+  }) async {
     final scope = await currentScope();
     if (scope == null || (expectedScope != null && scope != expectedScope)) {
       throw StateError('主账号已变化，请重新确认登录');
     }
     final prefs = await SharedPreferences.getInstance();
     if (await currentScope() != scope) throw StateError('主账号已变化');
+    if (userName != null && userName.isNotEmpty) {
+      await prefs.setString(
+        '$_sessionScopeKey.user.${_suffix(scope)}',
+        userName,
+      );
+    }
     await prefs.setString(_sessionScopeKey, scope);
+  }
+
+  Future<String?> boundUserName(String scope) async {
+    final prefs = await SharedPreferences.getInstance();
+    if (prefs.getString(_sessionScopeKey) != scope) return null;
+    return prefs.getString('$_sessionScopeKey.user.${_suffix(scope)}');
   }
 
   Future<bool> isCurrentSessionBound() async {

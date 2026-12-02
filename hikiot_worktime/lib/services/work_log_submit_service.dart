@@ -14,10 +14,14 @@ import '../utils/work_log_project_list_lookup.dart';
 import '../utils/work_log_request_capture.dart';
 import '../utils/work_log_saved_capture.dart';
 import '../utils/work_log_submit_script.dart';
+import 'boss_session_runner.dart';
+import 'boss_credentials_service.dart';
 import 'storage_service.dart';
 import 'monthly_report_balance_service.dart';
 import '../models/monthly_report_balance.dart';
 import '../utils/perf_frame_probe.dart';
+
+typedef BossWriteIdentity = ({String scope, int authRevision, String userId});
 
 /// 提交配置的解析结果
 class BossConstantsResolution {
@@ -614,27 +618,41 @@ class WorkLogSubmitService {
   }
 
   /// 查询该日在 BOSS 已填报的工时，取不到返回 null（未知，不等于 0）。
-  Future<double?> queryExistingHours(String dateStr) =>
-      PerfFrameProbe.measure('boss.used_hours', () async {
-        final raw = await runScript(
-          WorkLogBossHours.buildFetchSingleDayScript(
-            dateStr: dateStr,
-            captureStoreName: _store,
-          ),
-        );
-        return WorkLogBossHours.parseSingleDay(raw);
-      });
+  Future<double?> queryExistingHours(
+    String dateStr, {
+    String? expectedUserId,
+  }) => PerfFrameProbe.measure('boss.used_hours', () async {
+    final raw = await runScript(
+      WorkLogBossHours.buildFetchSingleDayScript(
+        dateStr: dateStr,
+        expectedUserId: expectedUserId,
+        captureStoreName: _store,
+      ),
+    );
+    return WorkLogBossHours.parseSingleDay(raw);
+  });
 
   /// 提交前已查到的服务端合计也要通知各页面，迟到查询不能覆盖新保存。
-  Future<double?> queryAndCacheExistingHours(String dateStr) async {
+  Future<double?> queryAndCacheExistingHours(
+    String dateStr, {
+    BossWriteIdentity? identity,
+  }) async {
     final revision = StorageService.bossHoursRevision;
-    final hours = await queryExistingHours(dateStr);
+    final hours = await queryExistingHours(
+      dateStr,
+      expectedUserId: identity?.userId,
+    );
+    if (identity != null && await captureWriteIdentity() != identity) {
+      return null;
+    }
     if (hours != null && hours.isFinite && hours >= 0) {
       try {
         await _storage.saveBossHoursForDate(
           dateStr,
           hours,
           expectedRevision: revision,
+          expectedScope: identity?.scope,
+          expectedAuthRevision: identity?.authRevision,
         );
       } catch (_) {
         // 本地缓存失败不改变去重查询结果，不能因此再次提交已有日志。
@@ -644,12 +662,51 @@ class WorkLogSubmitService {
   }
 
   /// 增量读取网页保存成功事件，查询动作本身不向 BOSS 写入任何日志。
-  Future<List<BossWorkLogReference>> readConfirmedWebSaves() async {
+  Future<List<BossWorkLogReference>> readConfirmedWebSaves(
+    BossWriteIdentity identity,
+  ) async {
     return WorkLogSavedCapture.parse(
       await runScript(
-        WorkLogSavedCapture.build(captureStoreName: _store),
+        WorkLogSavedCapture.build(
+          captureStoreName: _store,
+          expectedUserId: identity.userId,
+        ),
         logResult: false,
       ),
+    );
+  }
+
+  Future<String?> _expectedUserName(String scope) async {
+    final credentials = BossCredentialsService(storage: _storage);
+    return await credentials.boundUserName(scope) ??
+        (await credentials.loadForCurrentScope())?.userName;
+  }
+
+  /// 在展示确认界面之前固定主账号与当前网页账号，后续每次写入重新核对。
+  Future<BossWriteIdentity?> captureWriteIdentity() async {
+    final revision = await _storage.loadAuthRevision();
+    final scope = await _storage.loadBossCredentialScope();
+    if (scope == null) return null;
+    final expectedUserName = await _expectedUserName(scope);
+    if (expectedUserName == null) return null;
+    final raw = await runScript(
+      WorkLogSubmitScript.buildSessionProbeScript(
+        captureStoreName: _store,
+        expectedUserName: expectedUserName,
+      ),
+      logResult: false,
+    );
+    final decoded = jsonDecode(raw ?? '{}');
+    if (decoded is! Map ||
+        decoded['ready'] != true ||
+        decoded['userId'] is! String ||
+        !await _matchesIdentity((scope: scope, authRevision: revision))) {
+      return null;
+    }
+    return (
+      scope: scope,
+      authRevision: revision,
+      userId: decoded['userId'] as String,
     );
   }
 
@@ -659,8 +716,12 @@ class WorkLogSubmitService {
     required String actWork,
     required Map<String, String> constants,
     MonthlyReportSnapshot? monthlyBalance,
-    ({String scope, int authRevision})? expectedIdentity,
+    required BossWriteIdentity identity,
   }) async {
+    final expectedIdentity = (
+      scope: identity.scope,
+      authRevision: identity.authRevision,
+    );
     try {
       // 月度建议只在用户采用且整月数据仍一致时使用；不影响原有单日手填流程。
       if (monthlyBalance != null) {
@@ -694,6 +755,7 @@ class WorkLogSubmitService {
         WorkLogSubmitScript.build(
           workLogData: workLogData,
           dateStr: entry.date,
+          expectedUserId: identity.userId,
           captureStoreName: _store,
         ),
       );
@@ -703,6 +765,11 @@ class WorkLogSubmitService {
         final objectId = result.objectId;
         if (objectId != null && await _matchesIdentity(expectedIdentity)) {
           try {
+            await _storage.bindWorkLogOwner(
+              objectId,
+              expectedIdentity.scope,
+              identity.userId,
+            );
             await _storage.saveWorkLogObjectId(entry.date, objectId);
           } catch (_) {
             // 服务端已确认保存；本地编辑索引失败不能改成失败或阻断合计回读。
@@ -714,7 +781,7 @@ class WorkLogSubmitService {
         await refreshReportedHoursAfterSave(
           entry.date,
           confirmedHours: result.existingHours,
-          expectedIdentity: expectedIdentity,
+          identity: identity,
         );
       }
       return result;
@@ -736,14 +803,19 @@ class WorkLogSubmitService {
   Future<void> refreshReportedHoursAfterSave(
     String date, {
     double? confirmedHours,
-    ({String scope, int authRevision})? expectedIdentity,
+    required BossWriteIdentity identity,
   }) async {
     try {
-      if (!await _matchesIdentity(expectedIdentity)) return;
+      if (!await _matchesIdentity((
+        scope: identity.scope,
+        authRevision: identity.authRevision,
+      ))) {
+        return;
+      }
       await _storage.markBossHoursDateChanged(
         date,
-        expectedScope: expectedIdentity?.scope,
-        expectedAuthRevision: expectedIdentity?.authRevision,
+        expectedScope: identity.scope,
+        expectedAuthRevision: identity.authRevision,
       );
       if (confirmedHours != null &&
           confirmedHours.isFinite &&
@@ -751,20 +823,23 @@ class WorkLogSubmitService {
         await _storage.saveBossHoursForDate(
           date,
           confirmedHours,
-          expectedScope: expectedIdentity?.scope,
-          expectedAuthRevision: expectedIdentity?.authRevision,
+          expectedScope: identity.scope,
+          expectedAuthRevision: identity.authRevision,
         );
       }
       final revision = StorageService.bossHoursRevision;
-      final hours = await queryExistingHours(date);
+      final hours = await queryExistingHours(
+        date,
+        expectedUserId: identity.userId,
+      );
       // 刚保存成功却读到0属于尚未确认，保留已有记录等待后续单日刷新。
       if (hours == null || !hours.isFinite || hours <= 0) return;
       await _storage.saveBossHoursForDate(
         date,
         hours,
         expectedRevision: revision,
-        expectedScope: expectedIdentity?.scope,
-        expectedAuthRevision: expectedIdentity?.authRevision,
+        expectedScope: identity.scope,
+        expectedAuthRevision: identity.authRevision,
       );
     } catch (_) {
       // 页面稍后仍可刷新；不要把查询失败包装成提交失败而诱导重复提交。
@@ -834,11 +909,22 @@ class WorkLogSubmitService {
   }
 
   /// 按已知的 BOSS 记录 ID 读取服务端原始日志。
-  Future<BossWorkLogRecord?> loadSubmittedLog(String objectId) async {
-    if (!objectId.startsWith('WORKLOG_')) return null;
+  Future<BossWorkLogRecord?> loadSubmittedLog(
+    String objectId, {
+    required BossWriteIdentity identity,
+  }) async {
+    if (!objectId.startsWith('WORKLOG_') ||
+        !await _storage.ownsWorkLog(
+          objectId,
+          identity.scope,
+          identity.userId,
+        )) {
+      return null;
+    }
     return WorkLogEditScript.parseFetchResult(
       await runScript(
         WorkLogEditScript.buildFetch(
+          expectedUserId: identity.userId,
           objectId: objectId,
           captureStoreName: _store,
         ),
@@ -848,13 +934,27 @@ class WorkLogSubmitService {
 
   /// 记住用户刚在可见 BOSS 页面打开的历史日志，供返回工作日志页后编辑。
   Future<BossWorkLogReference?> rememberLatestViewedLog() async {
+    final revision = await _storage.loadAuthRevision();
+    final scope = await _storage.loadBossCredentialScope();
+    if (scope == null) return null;
+    final userName = await _expectedUserName(scope);
+    if (userName == null) return null;
     final reference = WorkLogEditScript.parseDiscoveredReference(
       await runScript(
-        WorkLogEditScript.buildDiscoverCaptured(captureStoreName: _store),
+        WorkLogEditScript.buildDiscoverCaptured(
+          captureStoreName: _store,
+          expectedUserName: userName,
+        ),
         logResult: false,
       ),
     );
-    if (reference != null) {
+    if (reference?.userId != null &&
+        await _matchesIdentity((scope: scope, authRevision: revision))) {
+      await _storage.bindWorkLogOwner(
+        reference!.objectId,
+        scope,
+        reference.userId!,
+      );
       await _storage.saveWorkLogObjectId(reference.date, reference.objectId);
     }
     return reference;
@@ -863,10 +963,31 @@ class WorkLogSubmitService {
   /// 更新已提交日志，并在服务端复读验证后刷新本地 BOSS 工时缓存。
   Future<WorkLogUpdateResult> updateSubmittedLog({
     required BossWorkLogRecord record,
+    required BossWriteIdentity identity,
     required String title,
     required String content,
     required String actWork,
   }) async {
+    final expected = (
+      scope: identity.scope,
+      authRevision: identity.authRevision,
+    );
+    if (!await _matchesIdentity(expected)) {
+      return const WorkLogUpdateResult(
+        status: WorkLogUpdateStatus.deferred,
+        message: '账号已变化，请重新打开原日志',
+      );
+    }
+    if (!await _storage.ownsWorkLog(
+      record.objectId,
+      identity.scope,
+      identity.userId,
+    )) {
+      return const WorkLogUpdateResult(
+        status: WorkLogUpdateStatus.deferred,
+        message: '请先在当前 BOSS 账号的我的工作日志中打开原记录，再返回编辑',
+      );
+    }
     final workLogData = WorkLogEditScript.buildUpdatedData(
       record: record,
       title: title,
@@ -876,16 +997,18 @@ class WorkLogSubmitService {
     final result = WorkLogEditScript.parseUpdateResult(
       await runScript(
         WorkLogEditScript.buildUpdate(
+          expectedUserId: identity.userId,
           workLogData: workLogData,
           captureStoreName: _store,
         ),
       ),
     );
-    if (result.status == WorkLogUpdateStatus.updated) {
+    if (result.status == WorkLogUpdateStatus.updated ||
+        result.status == WorkLogUpdateStatus.readbackDiffers) {
       final date = record.date;
       if (date.isNotEmpty) {
         // 编辑返回的是单条记录时长，日期总填报工时必须重新查询。
-        await refreshReportedHoursAfterSave(date);
+        await refreshReportedHoursAfterSave(date, identity: identity);
       }
     }
     return result;
@@ -893,7 +1016,7 @@ class WorkLogSubmitService {
 
   /// 收集诊断信息，供学不到配置时反馈。
   ///
-  /// 返回 (可读结论, 完整报告)。凭据已在脚本内打码。
+  /// 返回可读结论与固定结构的统计报告。
   Future<(String?, String)> collectDiagnostics(String projectName) async {
     final raw = await runScript(
       WorkLogDiagnosticsScript.build(
@@ -906,13 +1029,14 @@ class WorkLogSubmitService {
     try {
       decoded = raw == null || raw.isEmpty ? null : jsonDecode(raw);
     } catch (_) {
-      decoded = raw;
+      decoded = null;
     }
 
     final report = const JsonEncoder.withIndent('  ').convert({
       'stage': 'learnConstantsFailed',
-      'preferredProjectName': projectName,
-      'diagnostics': decoded,
+      'diagnostics': decoded is Map && decoded.containsKey('frameCount')
+          ? decoded
+          : null,
     });
     final conclusion = decoded is Map
         ? decoded['conclusion']?.toString()
@@ -922,11 +1046,13 @@ class WorkLogSubmitService {
 
   Future<String?> runScript(String script, {bool logResult = true}) async {
     try {
+      if (!BossSessionRunner.isActionActive(_controller)) return null;
       final raw = await _controller.evaluateJavascript(source: script);
-      if (logResult) debugPrint('[日志提交] 脚本返回=${raw?.toString()}');
+      if (!BossSessionRunner.isActionActive(_controller)) return null;
+      if (logResult) debugPrint('[日志提交] 脚本执行结束');
       return raw?.toString();
     } catch (e) {
-      return '{"ok":false,"reason":"evalError","message":"$e"}';
+      return jsonEncode({'ok': false, 'reason': 'evalError'});
     }
   }
 

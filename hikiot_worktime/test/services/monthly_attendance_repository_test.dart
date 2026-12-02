@@ -528,6 +528,26 @@ void main() {
       },
     );
 
+    test('当日刷新收到空响应时保留已确认的打卡记录', () async {
+      final repository = MonthlyAttendanceRepository(
+        storage: StorageService(),
+        loadMonthlyAttendance: (_, _) async => {},
+        loadDailyAttendance: (_, _) async => {},
+      );
+      final existing = {
+        '2026-06-08': {'hours': 8.5, 'checkIn': '09:00', 'isLate': true},
+      };
+      final result = await repository.refreshDate(
+        teamNo: 'team-1',
+        personNo: 'person-1',
+        selectedMonth: DateTime(2026, 6),
+        targetDate: DateTime(2026, 6, 8),
+        currentData: existing,
+      );
+      expect(result.updatedCount, 0);
+      expect(result.monthlyData, existing);
+    });
+
     test(
       'refreshes a selected day so monthly cache follows daily page updates',
       () async {

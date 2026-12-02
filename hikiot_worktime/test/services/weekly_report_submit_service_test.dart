@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hikiot_worktime/services/weekly_report_plan_service.dart';
 import 'package:hikiot_worktime/services/weekly_report_submit_service.dart';
@@ -124,6 +126,58 @@ void main() {
     expect(result.submittedDates, ['2026-11-23']);
     expect(result.unattemptedDates, ['2026-11-24', '2026-11-25']);
     expect(result.isComplete, isFalse);
+  });
+
+  test('整批在第二日保存时超时，保留首日和待确认日期，迟到响应不能启动第三日', () async {
+    final started = Completer<void>();
+    final reply = Completer<WorkLogSubmitResult>();
+    final writes = <String>[];
+    var active = true;
+    WeeklyReportSubmitOutcome? snapshot;
+    final batch = WeeklyReportSubmitService.submit(
+      rows: [_row(23, 810), _row(24, 820), _row(25, 820)],
+      constantsByProject: _constants,
+      isActive: () => active,
+      onProgress: (value) {
+        if (active) snapshot = value;
+      },
+      canSubmit: (_) async => true,
+      submitRow: (entry, _, _) async {
+        writes.add(entry.date);
+        if (writes.length == 1) return _success;
+        started.complete();
+        return reply.future;
+      },
+    );
+    await started.future;
+    active = false;
+    final displayed = snapshot!;
+    expect(displayed.submittedDates, ['2026-11-23']);
+    expect(
+      displayed.attempted['2026-11-24']?.status,
+      WorkLogSubmitStatus.deferred,
+    );
+    expect(displayed.unattemptedDates, ['2026-11-25']);
+    reply.complete(_success);
+    await batch;
+    expect(writes, ['2026-11-23', '2026-11-24']);
+    expect(displayed.submittedDates, ['2026-11-23']);
+  });
+
+  test('校验期间过期时当前日仍未尝试', () async {
+    var active = true;
+    final result = await WeeklyReportSubmitService.submit(
+      rows: [_row(23, 810)],
+      constantsByProject: _constants,
+      isActive: () => active,
+      canSubmit: (_) async {
+        active = false;
+        return true;
+      },
+      submitRow: (_, _, _) async => fail('过期后不得进入单日提交'),
+    );
+    expect(result.attempted, isEmpty);
+    expect(result.unattemptedDates, ['2026-11-23']);
   });
 
   test('后一天缺审核人时整批拦截，避免先写第一天', () async {

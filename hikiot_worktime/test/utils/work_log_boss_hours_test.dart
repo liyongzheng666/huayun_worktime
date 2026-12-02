@@ -70,7 +70,7 @@ void main() {
       timeoutMs: 1000,
     );
     final actual = runJavaScript('''
-      var window={frames:[],__store:[{body:JSON.stringify({para:{UserID:'test',LoginID:'test'}})}]};
+      var window={frames:[],HoteamUI:{Security:{LoginPara:{UserID:'test',LoginID:'test'}}},__store:[{body:JSON.stringify({para:{UserID:'test',LoginID:'test'}})}]};
       var requests=0;
       class XMLHttpRequest {
         open(method,url,async) {if(!async) throw Error('must be async');}
@@ -96,7 +96,7 @@ void main() {
       timeoutMs: 150,
     );
     final actual = runJavaScript('''
-      var window={frames:[],__store:[{body:JSON.stringify({para:{UserID:'test',LoginID:'test'}})}]};
+      var window={frames:[],HoteamUI:{Security:{LoginPara:{UserID:'test',LoginID:'test'}}},__store:[{body:JSON.stringify({para:{UserID:'test',LoginID:'test'}})}]};
       var now=0,requests=0; Date.now=()=>now;
       class XMLHttpRequest {
         open() {} setRequestHeader() {}
@@ -124,7 +124,7 @@ void main() {
       captureStoreName: '__store',
     );
     final actual = runJavaScript('''
-      var window = {frames:[],__store:[{body:JSON.stringify({para:{UserID:'test',LoginID:'test'}})}]};
+      var window = {frames:[],HoteamUI:{Security:{LoginPara:{UserID:'test',LoginID:'test'}}},__store:[{body:JSON.stringify({para:{UserID:'test',LoginID:'test'}})}]};
       var requests=0, synchronous=0, active=0, peak=0, heartbeat=false;
       setTimeout(function(){heartbeat=true;},0);
       class XMLHttpRequest {
@@ -193,7 +193,7 @@ void main() {
         captureStoreName: '__store',
       );
       final actual = runJavaScript('''
-        var window = {frames:[],__store:[{body:JSON.stringify({para:{UserID:'test',LoginID:'test'}})}]};
+        var window = {frames:[],HoteamUI:{Security:{LoginPara:{UserID:'test',LoginID:'test'}}},__store:[{body:JSON.stringify({para:{UserID:'test',LoginID:'test'}})}]};
         class XMLHttpRequest {
           open() {} setRequestHeader() {}
           send(raw) {

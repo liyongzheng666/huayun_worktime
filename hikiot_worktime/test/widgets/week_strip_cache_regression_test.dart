@@ -14,7 +14,10 @@ void main() {
           .toIso8601String(),
     });
     final storage = StorageService();
-    await storage.saveTeamContext(teamNo: 'test');
+    await storage.saveToken('fixture');
+    await storage.saveTeamContext(teamNo: 'test', personNo: 'A');
+    final scope = await storage.loadBossCredentialScope();
+    final revision = await storage.loadAuthRevision();
     await storage.saveMonthlyData('test', '2020-01', {
       '2020-01-06': {'hours': 8.0},
       '2020-01-07': {'hours': 8.0},
@@ -56,8 +59,18 @@ void main() {
     expect(dots().every((d) => d.border != null), isTrue);
     expect(find.textContaining('提交状态未知'), findsOneWidget);
 
-    await storage.saveBossHoursForDate('2020-01-06', 8);
-    await storage.saveBossHoursForDate('2020-01-07', 0);
+    await storage.saveBossHoursForDate(
+      '2020-01-06',
+      8,
+      expectedScope: scope,
+      expectedAuthRevision: revision,
+    );
+    await storage.saveBossHoursForDate(
+      '2020-01-07',
+      0,
+      expectedScope: scope,
+      expectedAuthRevision: revision,
+    );
     key.currentState!.refresh();
     await tester.pumpAndSettle();
     const red = Color(0xFFE53935);

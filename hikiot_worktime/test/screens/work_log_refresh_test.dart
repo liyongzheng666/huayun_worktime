@@ -66,6 +66,8 @@ Future<void> selectDay(WidgetTester tester, DateTime date) async {
 void main() {
   late DateTime today;
   late String dateKey;
+  late String scope;
+  late int revision;
 
   setUp(() async {
     SharedPreferences.setMockInitialValues({});
@@ -74,6 +76,8 @@ void main() {
       teamNo: 'test-team',
       personNo: 'test-person',
     );
+    scope = (await StorageService().loadBossCredentialScope())!;
+    revision = await StorageService().loadAuthRevision();
     await HapticUtils.setMode(HapticMode.off);
     today = DateHelper.getWorkDate();
     dateKey = DateHelper.formatDate(today);
@@ -190,13 +194,23 @@ void main() {
     await tester.pumpAndSettle();
     expect(reportedText(tester), '6.50 小时');
 
-    await StorageService().saveBossHoursForDate(dateKey, 7.25);
+    await StorageService().saveBossHoursForDate(
+      dateKey,
+      7.25,
+      expectedScope: scope,
+      expectedAuthRevision: revision,
+    );
     await tester.pumpAndSettle();
 
     expect(reportedText(tester), '7.25 小时');
     expect(find.text('8.00'), findsOneWidget);
     expect(requests, 1);
-    await StorageService().saveBossHoursForDate(dateKey, 0);
+    await StorageService().saveBossHoursForDate(
+      dateKey,
+      0,
+      expectedScope: scope,
+      expectedAuthRevision: revision,
+    );
     await tester.pumpAndSettle();
     expect(reportedText(tester), '未填报');
     expect(find.text('已填报 · 打开 BOSS 查看'), findsNothing);
@@ -204,7 +218,13 @@ void main() {
   });
 
   testWidgets('查询失败保留旧工时并说明上次已填报，不误显示零', (tester) async {
-    await StorageService().saveBossHoursForDate(dateKey, 6.5);
+    await StorageService().saveBossHoursForDate(
+      dateKey,
+      6.5,
+      refreshedAt: DateTime.now().subtract(const Duration(hours: 1)),
+      expectedScope: scope,
+      expectedAuthRevision: revision,
+    );
     await pumpLog(
       tester,
       (_) async => const BossSessionResult(BossSessionStatus.failed),
@@ -234,6 +254,8 @@ void main() {
     await StorageService().saveBossHoursForDate(
       dateKey,
       0,
+      expectedScope: scope,
+      expectedAuthRevision: revision,
       refreshedAt: DateTime.now().subtract(const Duration(hours: 1)),
     );
     await pumpLog(
@@ -248,6 +270,11 @@ void main() {
   });
 
   testWidgets('已有历史日报ID但查询零合计提示核对，不冒充未填报', (tester) async {
+    await StorageService().bindWorkLogOwner(
+      'WORKLOG_known',
+      scope,
+      'USER_fixture',
+    );
     await StorageService().saveWorkLogObjectId(dateKey, 'WORKLOG_known');
     await pumpLog(
       tester,
@@ -256,6 +283,25 @@ void main() {
     await tester.pumpAndSettle();
     expect(reportedText(tester), '已有日报记录，工时待核对');
     expect(find.text('0.00 小时'), findsNothing);
+  });
+
+  testWidgets('切换员工后日志清空上一个员工的金额和记录入口', (tester) async {
+    final storage = StorageService();
+    await storage.bindWorkLogOwner('WORKLOG_other', scope, 'USER_fixture');
+    await storage.saveWorkLogObjectId(dateKey, 'WORKLOG_other');
+    await pumpLog(
+      tester,
+      (_) async => const BossSessionResult(BossSessionStatus.ok, 7.25),
+    );
+    await tester.pumpAndSettle();
+    expect(reportedText(tester), '7.25 小时');
+    await storage.saveTeamContext(
+      teamNo: 'test-team',
+      personNo: 'other-person',
+    );
+    await tester.pumpAndSettle();
+    expect(reportedText(tester), '待确认');
+    expect(find.textContaining('已有日报记录'), findsNothing);
   });
 
   testWidgets('快速换日期后旧查询晚到不覆盖当前日期已填报工时', (tester) async {
@@ -299,7 +345,12 @@ void main() {
     expect(_hasBossListeners, isFalse);
     reply.complete(const BossSessionResult(BossSessionStatus.ok, 6.5));
     await tester.pumpAndSettle();
-    await StorageService().saveBossHoursForDate(dateKey, 7.25);
+    await StorageService().saveBossHoursForDate(
+      dateKey,
+      7.25,
+      expectedScope: scope,
+      expectedAuthRevision: revision,
+    );
     await tester.pumpAndSettle();
 
     expect(_hasBossListeners, isFalse);

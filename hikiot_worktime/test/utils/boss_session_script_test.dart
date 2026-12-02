@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hikiot_worktime/utils/boss_session_script.dart';
 import 'package:hikiot_worktime/utils/work_log_boss_hours.dart';
+import 'package:hikiot_worktime/utils/work_log_edit_script.dart';
 import 'package:hikiot_worktime/utils/work_log_constants_scanner.dart';
 import 'package:hikiot_worktime/utils/work_log_csv_parser.dart';
 import 'package:hikiot_worktime/utils/work_log_diagnostics_script.dart';
@@ -88,7 +89,7 @@ void main() {
   });
 
   group('会话查找的筛选条件', () {
-    test('只依赖 UserID，不得要求 ServiceUri', () {
+    test('必须使用已认证的当前页面，且不得要求 ServiceUri', () {
       // ServiceUri 是我们自己要设进去的值，拿它当筛选条件是逻辑错误。
       // 登录后首页自动发的 CheckUserUnReadMessage / GetIntervals 不带
       // ServiceUri，但 para 完整——要求它会让刚登录时取不到会话。
@@ -98,9 +99,42 @@ void main() {
       ).firstMatch(sessionBody())?.group(1);
 
       expect(findPara, isNotNull, reason: '应存在 bossFindPara 函数');
-      expect(findPara!.contains('UserID'), isTrue);
+      expect(findPara!.contains('bossSession(null)'), isTrue);
       expect(findPara.contains('ServiceUri'), isFalse);
     });
+  });
+
+  test('确认后切换 BOSS 账号或登录尚未完成时，新建和编辑均不发写请求', () {
+    final scripts = [
+      WorkLogSubmitScript.build(
+        workLogData: {},
+        dateStr: '2026-12-02',
+        captureStoreName: store,
+        expectedUserId: 'userA',
+      ),
+      WorkLogEditScript.buildUpdate(
+        workLogData: {'EID': 'WORKLOG_1'},
+        captureStoreName: store,
+        expectedUserId: 'userA',
+      ),
+    ];
+    for (final script in scripts) {
+      for (final para in [
+        {'UserID': 'userA'},
+        {'UserID': 'userB', 'LoginID': 'sessionB'},
+      ]) {
+        final observed = runJavaScript('''
+          const para = ${jsonEncode(para)};
+          const window = {frames:[], HoteamUI:{Security:{LoginPara:para}},
+            __store:[{body:JSON.stringify({para})}]};
+          let requests = 0;
+          class XMLHttpRequest { constructor() { requests++; } }
+          const result = JSON.parse(eval(${jsonEncode(script)}));
+          console.log(JSON.stringify({requests, ok:result.ok}));
+        ''');
+        expect(observed, {'requests': 0, 'ok': false});
+      }
+    }
   });
 
   group('凭据不得进入脚本', () {
@@ -109,13 +143,11 @@ void main() {
       // 脚本里一旦出现这些字面量，就意味着有人在往外搬凭据。
       final combined = sessionBody() + BossSessionScript.callPreamble();
       expect(combined.contains('Password'), isFalse);
-      expect(combined.contains('LoginID'), isFalse);
     });
 
     test('所有业务脚本都不含凭据字段', () {
       allScripts().forEach((name, script) {
         expect(script.contains('Password'), isFalse, reason: '$name 脚本');
-        expect(script.contains('LoginID'), isFalse, reason: '$name 脚本');
       });
     });
   });
@@ -157,7 +189,7 @@ void main() {
       final actual = runJavaScript('''
         var fixturePara={UserID:'fixture-user',LoginID:'fixture-login',Password:'fixture-secret'};
         var original=JSON.stringify(fixturePara),requests=0,violations=[];
-        var window={frames:[],__store:[{body:JSON.stringify({para:fixturePara})}]};
+        var window={frames:[],HoteamUI:{Security:{LoginPara:fixturePara}},__store:[{body:JSON.stringify({para:fixturePara})}]};
         class XMLHttpRequest {
           constructor() {this.headers={};}
           open(method,url,async) {
@@ -211,62 +243,23 @@ void main() {
       expect(script.contains('conclusion'), isTrue);
     });
 
-    test('只输出 para 的 key，不输出值', () {
-      // 诊断报告会被复制出去发给别人，带上值等于泄露凭据
+    test('诊断仅输出计数与固定结论，不回传相邻报文或页面地址', () {
       final script = WorkLogDiagnosticsScript.build(
         captureStoreName: store,
         preferredProjectName: '某项目',
       );
-
-      expect(script.contains('Object.keys(para)'), isTrue);
-    });
-
-    test('取样片段必须先给凭据打码', () {
-      // 「抓到了但解析失败」时要把原始片段贴出来才能定位形状，
-      // 而 BOSS 的请求体里带明文 Password，直接贴等于泄露。
-      final script = WorkLogDiagnosticsScript.build(
-        captureStoreName: store,
-        preferredProjectName: '某项目',
-      );
-
-      expect(script.contains('function redact('), isTrue);
-      // Password/LoginID 只允许作为打码的匹配目标出现，且必须被替换成 ***
-      expect(script.contains(r'***'), isTrue);
-      expect(script.contains('redact(s.substring('), isTrue);
-    });
-
-    test('区分「响应被截断」与「形状不认识」', () {
-      // 抓包每条截断在 6000 字符，BOSS 列表响应远大于此。
-      // 键名被切掉和正则写错，在最终结果上完全一样，必须能分开。
-      final script = WorkLogDiagnosticsScript.build(
-        captureStoreName: store,
-        preferredProjectName: '某项目',
-      );
-
-      expect(script.contains('isTruncated'), isTrue);
-      expect(script.contains('responseLength'), isTrue);
-    });
-  });
-
-  group('诊断脚本的服务清单', () {
-    test('列出页面调过的每个 ServiceUri 及其响应特征', () {
-      // BOSS 所有业务共用一个 DataService 入口，靠 para.ServiceUri 区分。
-      // 已知 GetWorkHours 这类无状态服务可直接重放，因此只要知道
-      // 「列出我的工作日志」是哪个服务名，就不必再靠扫响应碰运气。
-      final script = WorkLogDiagnosticsScript.build(
-        captureStoreName: store,
-        preferredProjectName: '某项目',
-      );
-
-      expect(script.contains('report.services'), isTrue);
-      expect(script.contains('serviceUri'), isTrue);
-      expect(script.contains('respHasWorkLog'), isTrue);
-      expect(script.contains('respHasAuditor'), isTrue);
-      expect(script.contains('anyTruncated'), isTrue);
-      // 光有服务名不够，还得知道它吃哪些参数才能照着重放
-      expect(script.contains('paramKeys'), isTrue);
-      // 参数只取 key 不取值：值里可能带 Password
-      expect(script.contains('slot.paramKeys.push(ik)'), isTrue);
+      final report = runJavaScript('''
+        var window={frames:[], location:{href:'fixture-secret'}, __store:[{
+          body:JSON.stringify({para:{Password:'fixture-secret'}}),
+          response:'PROJECT_one fixture-secret'
+        }]};
+        var result=$script
+        console.log(result);
+      ''');
+      expect(report['totalCaptured'], 1);
+      expect(report['projectIdSeen'], true);
+      expect(jsonEncode(report), isNot(contains('fixture-secret')));
+      expect(report['truncatedResponses'], 0);
     });
   });
 }

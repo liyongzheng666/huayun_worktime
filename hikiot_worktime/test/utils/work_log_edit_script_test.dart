@@ -3,6 +3,8 @@ import 'dart:convert';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hikiot_worktime/utils/work_log_edit_script.dart';
 
+import '../support/javascript_runner.dart';
+
 void main() {
   const objectId = 'WORKLOG_123';
   const rawData = <String, dynamic>{
@@ -72,6 +74,30 @@ void main() {
         ),
         isNull,
       );
+    });
+
+    test('审批页打开或其他会话的历史列表不能认领记录，同会话本人列表可以', () {
+      final script = WorkLogEditScript.buildDiscoverCaptured(
+        captureStoreName: 'store',
+      );
+      final result = runJavaScript('''
+        const session = {UserID:'person',LoginID:'ticket'};
+        const entry = (service, reply, para=session) => ({status:200,
+          body:JSON.stringify({para:{...para,ServiceUri:service}}),response:JSON.stringify({d:reply})});
+        const window = {frames:[], HoteamUI:{Security:{LoginPara:session}}, store:[
+          entry('InforCenter.Common.ObjectService.GetObjectData',
+            {EID:'WORKLOG_1',LOGDATE_DisplayValue:'2026-12-02'})]};
+        const grid = {Rows:[[{ColName:'EID',ColText:'WORKLOG_1'}]]};
+        const history='InforCenter.WorkReport.ProjectService.GetHisWorkLogList';
+        const check = () => JSON.parse(eval(${jsonEncode(script)})).ok;
+        const values = [check()];
+        window.store.push(entry(history,grid,{UserID:'other', LoginID:'old'}));
+        values.push(check());
+        window.store.push(entry(history,grid));
+        values.push(check());
+        console.log(JSON.stringify(values));
+      ''');
+      expect(result, [false, false, true]);
     });
 
     test('发现脚本只读取 GetObjectData 响应中的 ID 与日期', () {
@@ -148,6 +174,48 @@ void main() {
       expect(script.contains('data.ENAME'), isTrue);
       expect(script.contains('data.LOGCONTENT'), isTrue);
       expect(script.contains('data.ACTWORK'), isTrue);
+    });
+
+    WorkLogUpdateResult simulateReadback(Object? afterHours) {
+      final requested = {...rawData, 'ACTWORK': '8.55'};
+      final update = WorkLogEditScript.buildUpdate(
+        workLogData: requested,
+        captureStoreName: '__store',
+      );
+      final before = {...rawData, 'ACTWORK': '8.50'};
+      final after = {...rawData, 'ACTWORK': afterHours};
+      final observed = runJavaScript('''
+        const para = { UserID: 'USERINFO_1', LoginID: 'test' };
+        global.window = {frames: [], HoteamUI: {Security: {LoginPara: para}},
+          __store: [{body: JSON.stringify({para})}]};
+        const replies = [${jsonEncode(before)}, true, ${jsonEncode(after)}];
+        let saves = 0;
+        global.XMLHttpRequest = class {
+          open() {}
+          setRequestHeader() {}
+          send(body) {
+            if (JSON.parse(body).para.ServiceUri.endsWith('SaveWorkLogObject')) saves++;
+            this.status = 200;
+            this.responseText = JSON.stringify({d: replies.shift()});
+          }
+        };
+        const raw = eval(${jsonEncode(update)});
+        console.log(JSON.stringify({raw, saves}));
+      ''');
+      expect(observed['saves'], 1);
+      return WorkLogEditScript.parseUpdateResult(observed['raw'] as String);
+    }
+
+    test('只有精确回读才确认，工时差异保留 BOSS 当前值', () {
+      expect(simulateReadback('8.55').status, WorkLogUpdateStatus.updated);
+      final changed = simulateReadback(8.6);
+      expect(changed.status, WorkLogUpdateStatus.readbackDiffers);
+      expect(changed.hours, 8.6);
+      expect(changed.readback?['ACTWORK'], 8.6);
+      final unchanged = simulateReadback('8.5');
+      expect(unchanged.status, WorkLogUpdateStatus.readbackDiffers);
+      expect(unchanged.message, contains('修改前相同'));
+      expect(simulateReadback(null).status, WorkLogUpdateStatus.deferred);
     });
 
     test('无法复核时按暂缓处理，避免立即重复更新', () {

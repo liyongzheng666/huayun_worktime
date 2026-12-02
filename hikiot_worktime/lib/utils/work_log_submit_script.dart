@@ -59,18 +59,21 @@ class WorkLogSubmitScript {
   /// 一旦抓到带 UserID 的 para 即可提交。
   ///
   /// 返回 JSON：`{"ready":true,"userName":"..."}`
-  static String buildSessionProbeScript({required String captureStoreName}) {
+  static String buildSessionProbeScript({
+    required String captureStoreName,
+    String? expectedUserName,
+  }) {
     return '''
       (function() {
         ${BossSessionScript.sessionPreamble(captureStoreName: captureStoreName)}
 
-        var para = bossFindPara();
+        var para = bossSession(${jsonEncode(expectedUserName)}).para;
         if (!para) {
           return JSON.stringify({ ready: false, captured: bossCaptured().length });
         }
         return JSON.stringify({
           ready: true,
-          userName: para.UserName || '',
+          userId: para.UserID,
           captured: bossCaptured().length
         });
       })();
@@ -212,6 +215,7 @@ class WorkLogSubmitScript {
   static String build({
     required Map<String, dynamic> workLogData,
     required String dateStr,
+    String? expectedUserId,
     required String captureStoreName,
   }) {
     final dataJson = jsonEncode(jsonEncode(workLogData));
@@ -229,7 +233,7 @@ class WorkLogSubmitScript {
 
         // 复用抓包里的会话上下文，凭据始终停留在网页会话中，不落到 APP 存储
         var para = bossFindPara();
-        if (!para) return ${BossSessionScript.noSessionResult};
+        if (!para || (${jsonEncode(expectedUserId)} !== null && para.UserID !== ${jsonEncode(expectedUserId)})) return ${BossSessionScript.noSessionResult};
 
         // BOSS 的保存接口不幂等。必须在真正写入前现查一次：查不到不是 0，
         // 而是无法证明安全，此时宁可暂缓，也不能带着未知状态继续写。

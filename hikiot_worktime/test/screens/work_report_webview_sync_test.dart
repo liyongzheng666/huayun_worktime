@@ -6,6 +6,7 @@ import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hikiot_worktime/screens/work_report_webview_screen.dart';
 import 'package:hikiot_worktime/services/storage_service.dart';
+import 'package:hikiot_worktime/services/boss_credentials_service.dart';
 import 'package:hikiot_worktime/utils/work_log_csv_parser.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -22,6 +23,9 @@ class _Controller implements InAppWebViewController {
     ContentWorld? contentWorld,
   }) async {
     sources.add(source);
+    if (source.contains('userId: para.UserID')) {
+      return jsonEncode({'ready': true, 'userId': 'test-user'});
+    }
     if (source.contains('__workLogObservedSave')) {
       await captureGate?.future;
       final events = List.of(savedEvents);
@@ -82,6 +86,11 @@ void main() {
 
   setUp(() async {
     SharedPreferences.setMockInitialValues({});
+    await storage.saveToken('fixture-token');
+    await storage.saveTeamContext(teamNo: 'T', personNo: 'P');
+    await BossCredentialsService(
+      storage: storage,
+    ).bindCurrentSession(userName: 'test-account');
     controller = _Controller();
     platform = _Platform(controller);
     InAppWebViewPlatform.instance = platform;
@@ -133,6 +142,23 @@ void main() {
     await close(tester);
   });
 
+  testWidgets('主账号切换后未绑定 BOSS 时不会查询或提交', (tester) async {
+    await storage.saveToken('other-fixture-token');
+    await storage.saveTeamContext(teamNo: 'T', personNo: 'other-person');
+    await open(tester);
+    await tester.tap(find.text('提交日志'));
+    await pump(tester);
+    expect(
+      controller.sources.where(
+        (source) =>
+            source.contains('WorkReportService.GetWorkHours') ||
+            source.contains('bossCall(para, SAVE_SERVICE_URI'),
+      ),
+      isEmpty,
+    );
+    await close(tester);
+  });
+
   testWidgets('网页保存其它日期后回读合计，重复轮询不重复查询', (tester) async {
     await open(tester);
     controller.savedEvents.add({
@@ -146,6 +172,11 @@ void main() {
     await pump(tester);
     expect((await storage.loadBossHours('2026-09'))['2026-09-09'], 6.5);
     expect((await storage.loadBossHours('2026-09'))[date], isNull);
+    final snapshot = await storage.loadBossMonthSnapshot(
+      '2026-09',
+      expectedScope: await storage.loadBossCredentialScope(),
+    );
+    expect(snapshot.ownedDates, contains('2026-09-09'));
     final queries = controller.sources
         .where((source) => source.contains('WorkReportService.GetWorkHours'))
         .length;

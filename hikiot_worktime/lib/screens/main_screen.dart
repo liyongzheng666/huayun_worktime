@@ -156,9 +156,12 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
     }
   }
 
+  int _tabRevision = 0;
+
   Future<void> _onTabTap(int index) async {
     // 当前页已有独立的下拉刷新入口；重复选中导航无需重新加载所有数据。
     if (index == _currentIndex) return;
+    final revision = ++_tabRevision;
     if (PlatformCapabilities.supportsTodayWrapUp) {
       unawaited(HapticUtils.selectionClick());
     }
@@ -176,18 +179,20 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
     }
 
     // 切换到每月页面时,从存储刷新数据（包括从每日页面修改的手动标记）
-    if (index == 1 && !_startupRefreshing && _monthlyKey.currentState != null) {
-      await _monthlyKey.currentState!.refreshFromStorage();
+    final month = _monthlyKey.currentState;
+    if (index == 1 && !_startupRefreshing && month != null) {
+      await month.refreshFromStorage();
+      if (!mounted || revision != _tabRevision || !month.mounted) return;
       final snapshot = _dailyKey.currentState?.confirmedDaySnapshot;
       if (snapshot != null) {
-        await _monthlyKey.currentState!.syncConfirmedDayFromDaily(
+        await month.syncConfirmedDayFromDaily(
           snapshot.date,
           snapshot.attendanceData,
         );
       } else {
         final selectedDate = _dailyKey.currentState?.selectedDate;
         if (selectedDate != null) {
-          await _monthlyKey.currentState!.refreshDateData(selectedDate);
+          await month.refreshDateData(selectedDate);
         }
       }
     }
@@ -196,7 +201,7 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
     if (index == 2 && _workLogKey.currentState != null) {
       await _workLogKey.currentState!.refreshData();
     }
-    if (index != 3) {
+    if (mounted && revision == _tabRevision && index != 3) {
       await _reportReminderKey.currentState?.refresh();
     }
   }
@@ -204,6 +209,7 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
   /// 今日卡片直达原有导入、登录和提交确认流程，不绕过核对环节。
   Future<void> _openWrapUpTask(TodayWrapUpAction action, DateTime date) async {
     if (!mounted) return;
+    ++_tabRevision;
     setState(() => _currentIndex = 2);
     await _workLogKey.currentState?.handleWrapUpAction(date, action);
   }

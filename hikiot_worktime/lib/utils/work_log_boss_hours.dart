@@ -173,6 +173,7 @@ class WorkLogBossHours {
   /// 返回 JSON：`{"ok":true,"used":10.3}`，`used > 0` 即当天已有日志。
   static String buildFetchSingleDayScript({
     required String dateStr,
+    String? expectedUserId,
     required String captureStoreName,
   }) {
     return '''
@@ -182,7 +183,7 @@ class WorkLogBossHours {
         $pickUsedPreamble
 
         var para = bossFindPara();
-        if (!para) return JSON.stringify({ ok: false, reason: 'noSession' });
+        if (!para || (${jsonEncode(expectedUserId)} !== null && para.UserID !== ${jsonEncode(expectedUserId)})) return JSON.stringify({ ok: false, reason: 'noSession' });
 
         var res = bossCall(
           para,

@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:hikiot_worktime/core/constants/constants.dart';
 import 'package:hikiot_worktime/screens/main_screen.dart';
 import 'package:hikiot_worktime/screens/monthly_calendar_screen.dart';
@@ -244,6 +245,7 @@ void main() {
   });
 
   testWidgets('冷启动停留在今日时不抢跑隐藏月度 BOSS WebView，切到月度复用今日确认结果', (tester) async {
+    FlutterSecureStorage.setMockInitialValues({});
     PlatformCapabilities.debugOverride =
         const PlatformCapabilitiesOverride.ios();
     final storage = StorageService();

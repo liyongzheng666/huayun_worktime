@@ -65,7 +65,12 @@ class WorkLogHistoryLookup {
             try {
               var outer = JSON.parse(e.body);
               if (!outer.para || outer.para.ServiceUri !== SERVICE_URI) continue;
-              return { entry: e, inner: JSON.parse(outer.content).para };
+              if (outer.para.UserID !== para.UserID || outer.para.LoginID !== para.LoginID) continue;
+              var captured = JSON.parse(outer.content).para, inner = {};
+              for (var key of ['ViewName','ParaList','CustomViewFilterString','PageIndex','PageSize','Pager','Sort','Filter']) {
+                if (Object.prototype.hasOwnProperty.call(captured,key)) inner[key] = captured[key];
+              }
+              return { entry: e, inner: inner };
             } catch (err) {}
           }
           return null;
@@ -89,6 +94,8 @@ class WorkLogHistoryLookup {
           };
         }
 
+        var para = bossFindPara();
+        if (!para) return ${BossSessionScript.noSessionResult};
         var found = findHisRequest();
         if (!found) {
           return JSON.stringify({
@@ -102,8 +109,7 @@ class WorkLogHistoryLookup {
         var grid = null;
         var source = '';
 
-        var para = bossFindPara();
-        if (para) {
+        {
           var res = bossCall(para, SERVICE_URI, found.inner);
           if (res.ok && res.text) {
             grid = unwrapGrid(res.text);

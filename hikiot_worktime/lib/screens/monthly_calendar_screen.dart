@@ -73,6 +73,22 @@ class MonthlyCalendarScreenState extends State<MonthlyCalendarScreen> {
   // 选中的月份
   DateTime _selectedMonth = DateTime.now();
 
+  int _monthRequest = 0;
+
+  // 请求开始时固定月份和人员；切月往返时也以最后一次请求为准。
+  bool Function() _beginMonthRequest() {
+    final request = ++_monthRequest;
+    final month = _selectedMonth;
+    final team = _teamNo;
+    final person = _personNo;
+    return () =>
+        mounted &&
+        request == _monthRequest &&
+        month == _selectedMonth &&
+        team == _teamNo &&
+        person == _personNo;
+  }
+
   // 月度数据: {日期字符串: {工时, 类型, 是否手动, ...}}
   Map<String, Map<String, dynamic>> _monthlyData = {};
 
@@ -87,6 +103,7 @@ class MonthlyCalendarScreenState extends State<MonthlyCalendarScreen> {
   Set<String> _knownBossRecordDates = {};
   int _bossReadSeq = 0;
   String? _bossDisplayMonth;
+  String? _bossDisplayScope;
 
   // 是否包含今日工时数据（适用于第二天上班只打了上班卡想看之前数据的情况）
   bool _includeTodayData = true;
@@ -186,29 +203,28 @@ class MonthlyCalendarScreenState extends State<MonthlyCalendarScreen> {
       }
     }
     try {
-      final snapshot = await _storage.loadBossMonthSnapshot(monthKey);
-      final recordIds = await _storage.loadWorkLogObjectIds();
-      final recordDates = recordIds.keys
-          .where((date) => date.startsWith('$monthKey-'))
-          .toSet();
+      final display = await _storage.loadBossMonthDisplay(monthKey);
       if (!mounted ||
-          !snapshot.consistent ||
-          !snapshot.isValid ||
-          snapshot.revision != StorageService.bossHoursRevision ||
+          !display.consistent ||
           seq != _bossReadSeq ||
           monthKey != DateHelper.formatMonth(_selectedMonth)) {
         return;
       }
-      if (mapEquals(_bossHoursState.value, snapshot.hours) &&
-          setEquals(_confirmedBossDates, snapshot.confirmedDates) &&
+      final sameScope = _bossDisplayScope == display.scope;
+      _bossDisplayScope = display.scope;
+      final hours = !display.valid && sameScope
+          ? _bossHoursState.value
+          : display.hours;
+      final recordDates = display.records.keys.toSet();
+      if (mapEquals(_bossHoursState.value, hours) &&
+          setEquals(_confirmedBossDates, display.confirmed) &&
           setEquals(_knownBossRecordDates, recordDates)) {
         return;
       }
       setState(() {
-        _confirmedBossDates = snapshot.confirmedDates;
+        _confirmedBossDates = display.confirmed;
         _knownBossRecordDates = recordDates;
-        // 记录ID或确认证明变化时，已打开的详情也需要通知，即使金额未变。
-        _bossHoursState.value = Map<String, double>.of(snapshot.hours);
+        _bossHoursState.value = Map<String, double>.of(hours);
       });
     } catch (_) {
       // 读取失败保留已有显示，不用空表冒充新的填报结果。
@@ -240,6 +256,7 @@ class MonthlyCalendarScreenState extends State<MonthlyCalendarScreen> {
   /// 初始化用户信息
   Future<void> _initializeUser({bool loadMonth = true}) async {
     if (!mounted) return;
+    ++_monthRequest;
     setState(() {
       _isUserContextReady = false;
       _isLoading = true;
@@ -308,7 +325,8 @@ class MonthlyCalendarScreenState extends State<MonthlyCalendarScreen> {
 
   /// 刷新今日数据（从API获取最新考勤）
   Future<void> refreshTodayData() async {
-    if (_personNo == null || _teamNo == null) return;
+    if (_isLoading || _personNo == null || _teamNo == null) return;
+    final isCurrent = _beginMonthRequest();
 
     try {
       final result = await _monthlyRepository.refreshToday(
@@ -318,7 +336,7 @@ class MonthlyCalendarScreenState extends State<MonthlyCalendarScreen> {
         currentData: _monthlyData,
       );
 
-      if (mounted && result.updatedCount > 0) {
+      if (isCurrent() && result.updatedCount > 0) {
         setState(() {
           _monthlyData = result.monthlyData;
           _holidayPlan = result.holidayPlan;
@@ -334,7 +352,14 @@ class MonthlyCalendarScreenState extends State<MonthlyCalendarScreen> {
     DateTime targetDate,
     Map<String, dynamic> attendanceData,
   ) async {
-    if (_teamNo == null) return;
+    if (_isLoading ||
+        _personNo == null ||
+        _teamNo == null ||
+        targetDate.year != _selectedMonth.year ||
+        targetDate.month != _selectedMonth.month) {
+      return;
+    }
+    final isCurrent = _beginMonthRequest();
     try {
       final result = await _monthlyRepository.applyConfirmedDailyAttendance(
         teamNo: _teamNo!,
@@ -343,7 +368,7 @@ class MonthlyCalendarScreenState extends State<MonthlyCalendarScreen> {
         currentData: _monthlyData,
         attendanceData: attendanceData,
       );
-      if (mounted && result.updatedCount > 0) {
+      if (isCurrent() && result.updatedCount > 0) {
         setState(() {
           _monthlyData = result.monthlyData;
           _holidayPlan = result.holidayPlan;
@@ -356,7 +381,14 @@ class MonthlyCalendarScreenState extends State<MonthlyCalendarScreen> {
 
   /// 刷新指定日期数据（用于每日页切换到月度页时同步当前日期）
   Future<void> refreshDateData(DateTime targetDate) async {
-    if (_personNo == null || _teamNo == null) return;
+    if (_isLoading ||
+        _personNo == null ||
+        _teamNo == null ||
+        targetDate.year != _selectedMonth.year ||
+        targetDate.month != _selectedMonth.month) {
+      return;
+    }
+    final isCurrent = _beginMonthRequest();
 
     try {
       final result = await _monthlyRepository.refreshDate(
@@ -367,7 +399,7 @@ class MonthlyCalendarScreenState extends State<MonthlyCalendarScreen> {
         currentData: _monthlyData,
       );
 
-      if (mounted && result.updatedCount > 0) {
+      if (isCurrent() && result.updatedCount > 0) {
         setState(() {
           _monthlyData = result.monthlyData;
           _holidayPlan = result.holidayPlan;
@@ -382,13 +414,22 @@ class MonthlyCalendarScreenState extends State<MonthlyCalendarScreen> {
   /// 从存储刷新显示数据(不调用API,仅重新应用手动标记)
   /// 用于从其他页面返回时同步显示最新的手动修改
   Future<void> refreshFromStorage() async {
+    if (_isLoading) {
+      await _readBossHoursCache();
+      return;
+    }
+    final isCurrent = _beginMonthRequest();
     await _readBossHoursCache();
-    if (_personNo == null || _teamNo == null) return;
+    if (!isCurrent() || _personNo == null || _teamNo == null) return;
 
     // 重新加载设置，确保目标相关配置是最新的
-    _pinnedTarget = await _storage.loadPinnedTarget();
-    _baseTarget = await _storage.loadBaseTarget();
-    _minTarget = await _storage.loadMinTarget();
+    final pinned = await _storage.loadPinnedTarget();
+    final base = await _storage.loadBaseTarget();
+    final min = await _storage.loadMinTarget();
+    if (!isCurrent()) return;
+    _pinnedTarget = pinned;
+    _baseTarget = base;
+    _minTarget = min;
     unawaited(refreshBossHoursSilently());
 
     if (_monthlyData.isEmpty) {
@@ -403,7 +444,7 @@ class MonthlyCalendarScreenState extends State<MonthlyCalendarScreen> {
       holidayPlan: _holidayPlan,
     );
 
-    if (!mounted) return;
+    if (!isCurrent()) return;
     setState(() {
       _monthlyData = result.monthlyData;
       _holidayPlan = result.holidayPlan;
@@ -428,16 +469,17 @@ class MonthlyCalendarScreenState extends State<MonthlyCalendarScreen> {
   }) async {
     if (_personNo == null || _teamNo == null) return null;
 
-    final monthStr = DateFormat('yyyy-MM').format(_selectedMonth);
+    final isCurrent = _beginMonthRequest();
 
     setState(() {
       _isLoading = true;
+      _syncStage = null;
       _error = null;
     });
 
     // 先用本地缓存秒开；仅页面可见时静默刷新 BOSS 整月，避免启动期后台抢跑 WebView。
     await _readBossHoursCache();
-    if (!mounted) return null;
+    if (!isCurrent()) return null;
     if (widget.isActive) {
       unawaited(refreshBossHoursSilently(month: _selectedMonth));
     }
@@ -449,7 +491,7 @@ class MonthlyCalendarScreenState extends State<MonthlyCalendarScreen> {
         selectedMonth: _selectedMonth,
         forceRefresh: forceRefresh,
       );
-      if (!mounted) return null;
+      if (!isCurrent()) return null;
 
       setState(() {
         _monthlyData = result.monthlyData;
@@ -478,13 +520,7 @@ class MonthlyCalendarScreenState extends State<MonthlyCalendarScreen> {
               }
               final updateResult = backgroundResult.updateResult;
               if (updateResult == null) return;
-              if (!mounted) return;
-              if (_teamNo != updateTeamNo || _personNo != updatePersonNo) {
-                return;
-              }
-              if (DateFormat('yyyy-MM').format(_selectedMonth) != monthStr) {
-                return;
-              }
+              if (!isCurrent()) return;
               setState(() {
                 _monthlyData = updateResult.monthlyData;
                 _holidayPlan = updateResult.holidayPlan;
@@ -493,7 +529,7 @@ class MonthlyCalendarScreenState extends State<MonthlyCalendarScreen> {
       }
       return result.source;
     } catch (e) {
-      if (!mounted) return null;
+      if (!isCurrent()) return null;
       setState(() {
         if (TokenExpiredService.isTokenExpiredError(e)) {
           _isUserContextReady = false;
@@ -518,11 +554,7 @@ class MonthlyCalendarScreenState extends State<MonthlyCalendarScreen> {
     final targetMonth = _selectedMonth;
     final targetTeam = _teamNo!;
     final targetPerson = _personNo!;
-    bool isCurrent() =>
-        mounted &&
-        _teamNo == targetTeam &&
-        DateHelper.formatMonth(_selectedMonth) ==
-            DateHelper.formatMonth(targetMonth);
+    final isCurrent = _beginMonthRequest();
     setState(() {
       _isLoading = true;
       _syncStage = forceAll ? '正在同步本月考勤…' : '正在检查最近考勤…';
@@ -575,7 +607,7 @@ class MonthlyCalendarScreenState extends State<MonthlyCalendarScreen> {
         );
       }
     } finally {
-      if (mounted) {
+      if (isCurrent()) {
         setState(() {
           _isLoading = false;
           _syncStage = null;
@@ -674,7 +706,8 @@ class MonthlyCalendarScreenState extends State<MonthlyCalendarScreen> {
 
   /// 公开方法: 静默触发智能更新（用于应用启动时）
   Future<void> smartUpdate() async {
-    if (_personNo == null || _teamNo == null) return;
+    if (_isLoading || _personNo == null || _teamNo == null) return;
+    final isCurrent = _beginMonthRequest();
     final background = await _monthlyRepository.smartQuickUpdateSafely(
       teamNo: _teamNo!,
       personNo: _personNo!,
@@ -683,7 +716,7 @@ class MonthlyCalendarScreenState extends State<MonthlyCalendarScreen> {
     );
 
     final result = background.updateResult;
-    if (!mounted || result == null) return;
+    if (!isCurrent() || result == null) return;
     setState(() {
       _monthlyData = result.monthlyData;
       _holidayPlan = result.holidayPlan;
@@ -1228,7 +1261,7 @@ class MonthlyCalendarScreenState extends State<MonthlyCalendarScreen> {
                   'yyyy-MM-dd',
                 ).format(DateTime(year, month, day));
                 final dayData = _monthlyData[dateStr];
-                final hours = dayData?['hours'] ?? 0.0;
+                final hours = (dayData?['hours'] as num?)?.toDouble() ?? 0.0;
                 final isToday = dateStr == todayStr;
 
                 // 判断日期类型 (过去/今天/未来)
@@ -1701,7 +1734,7 @@ class MonthlyCalendarScreenState extends State<MonthlyCalendarScreen> {
           builder: (context, setDialogState) {
             final checkIn = dayData['checkIn'] as String?;
             final checkOut = dayData['checkOut'] as String?;
-            final hours = dayData['hours'] as double? ?? 0.0;
+            final hours = (dayData['hours'] as num?)?.toDouble() ?? 0.0;
             final hasCrossDayPunch = dayData['hasCrossDayPunch'] == true;
 
             return AlertDialog(
@@ -2285,7 +2318,7 @@ class MonthlyCalendarScreenState extends State<MonthlyCalendarScreen> {
     _monthlyData.forEach((dateStr, data) {
       final date = DateTime.parse(dateStr);
       final type = data['type'] as String;
-      final hours = (data['hours'] ?? 0.0) as double;
+      final hours = (data['hours'] as num?)?.toDouble() ?? 0.0;
       final isOvertime = (data['isOvertime'] ?? false) as bool;
 
       final isFuture = isCurrentMonth && date.isAfter(today);
@@ -2430,7 +2463,7 @@ class MonthlyCalendarScreenState extends State<MonthlyCalendarScreen> {
       final todayData = _monthlyData[todayStr];
       if (todayData != null) {
         final todayType = todayData['type'] as String;
-        final todayHours = (todayData['hours'] ?? 0.0) as double;
+        final todayHours = (todayData['hours'] as num?)?.toDouble() ?? 0.0;
         final todayIsOvertime = (todayData['isOvertime'] ?? false) as bool;
 
         // 从总工时中减去今天的工时
@@ -2750,10 +2783,7 @@ class MonthlyCalendarScreenState extends State<MonthlyCalendarScreen> {
               const SizedBox(height: 8),
               Text(
                 '${WorkTimeCalculator.formatHours(hours)}h / ${WorkTimeCalculator.formatHours(targetHours)}h',
-                style: TextStyle(
-                  fontSize: 11,
-                  color: colors.onSurfaceVariant,
-                ),
+                style: TextStyle(fontSize: 11, color: colors.onSurfaceVariant),
               ),
             ],
           ),
@@ -2790,7 +2820,7 @@ class MonthlyCalendarScreenState extends State<MonthlyCalendarScreen> {
       final todayData = monthlyData[todayDateStr];
       if (todayData != null) {
         final type = todayData['type'] as String;
-        final hours = (todayData['hours'] ?? 0.0) as double;
+        final hours = (todayData['hours'] as num?)?.toDouble() ?? 0.0;
         todayIsWorkDay =
             type == AppConstants.typeWorkday ||
             type == AppConstants.typeLeave ||

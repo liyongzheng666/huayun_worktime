@@ -246,8 +246,14 @@ class WorkLogRepository {
       anyDayInWeek.day,
     ).subtract(Duration(days: anyDayInWeek.weekday - 1));
 
+    final authRevision = await _storage.loadAuthRevision();
+    final scope = await _storage.loadBossCredentialScope();
     final entries = await _storage.loadWorkLogEntries();
     final teamNo = await _storage.loadTeamNo();
+
+    final marks = teamNo == null
+        ? null
+        : await _storage.loadCalendarMarks(teamNo);
 
     // BOSS 已填报工时按月存放；同月快照只反序列化一次，避免循环内 7 次重复解码。
     final bossSnapshots = <String, BossMonthSnapshot>{};
@@ -256,7 +262,11 @@ class WorkLogRepository {
       final cached = bossSnapshots[monthKey];
       if (cached != null) return cached;
 
-      final loaded = await _storage.loadBossMonthSnapshot(monthKey, now: now);
+      final loaded = await _storage.loadBossMonthSnapshot(
+        monthKey,
+        now: now,
+        expectedScope: scope,
+      );
       bossSnapshots[monthKey] = loaded;
       return loaded;
     }
@@ -279,23 +289,29 @@ class WorkLogRepository {
       final dateStr = DateHelper.formatDate(date);
       final data = await monthData(date);
       final boss = await bossSnapshot(date);
-      final synced = boss.isValid
-          ? boss.confirmedDates.contains(dateStr)
-          : await _storage.hasFreshBossHoursForDate(dateStr, now: now);
+      final owned =
+          boss.consistent && boss.isValid && boss.ownedDates.contains(dateStr);
+      var row = data?[dateStr];
+      final mark = marks?[dateStr];
+      if (mark != null) {
+        row = CalendarMarkMerge.applyMark(row ?? const {}, mark);
+      }
 
       result.add(
         WorkLogDaySummary(
           date: date,
           dateStr: dateStr,
           hasEntry: entries.containsKey(dateStr),
-          hours: (data?[dateStr]?['hours'] as num?)?.toDouble(),
-          bossHours: boss.hours[dateStr],
-          bossSynced: synced,
+          hours: (row?['hours'] as num?)?.toDouble(),
+          bossHours: owned ? boss.hours[dateStr] : null,
+          bossSynced: owned && boss.confirmedDates.contains(dateStr),
         ),
       );
     }
     // 工时和确认证明分步读取；期间有写入时不能把旧金额配上新证明。
-    if (revision != StorageService.bossHoursRevision) {
+    if (scope != await _storage.loadBossCredentialScope() ||
+        authRevision != await _storage.loadAuthRevision() ||
+        revision != StorageService.bossHoursRevision) {
       return [
         for (final day in result)
           WorkLogDaySummary(
@@ -303,7 +319,7 @@ class WorkLogRepository {
             dateStr: day.dateStr,
             hasEntry: day.hasEntry,
             hours: day.hours,
-            bossHours: day.bossHours,
+            bossHours: null,
             bossSynced: false,
           ),
       ];
