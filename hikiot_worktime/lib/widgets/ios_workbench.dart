@@ -3,10 +3,13 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import '../models/today_wrap_up.dart';
+import '../services/xiao_cai_controller.dart';
 import '../utils/date_helper.dart';
 import '../utils/haptic_utils.dart';
 import '../utils/work_log_csv_parser.dart';
 import '../utils/work_time_calculator.dart';
+import '../utils/xiao_cai_mood.dart';
+import 'xiao_cai_mascot.dart';
 
 /// 工作台只展示页面已确认的数据，操作仍交由原页面处理。
 class IosWorkbench extends StatelessWidget {
@@ -27,6 +30,8 @@ class IosWorkbench extends StatelessWidget {
     this.isRefreshing = false,
     this.loadFailed = false,
     this.attendanceFailed = false,
+    this.dayType,
+    this.xiaoCaiController,
   });
 
   final DateTime selectedDate;
@@ -40,6 +45,8 @@ class IosWorkbench extends StatelessWidget {
   final bool isRefreshing;
   final bool loadFailed;
   final bool attendanceFailed;
+  final String? dayType;
+  final XiaoCaiController? xiaoCaiController;
   final VoidCallback onRefresh;
   final ValueChanged<DateTime> onSelectDate;
   final ValueChanged<TodayWrapUpAction> onAction;
@@ -182,6 +189,10 @@ class IosWorkbench extends StatelessWidget {
                       ),
                       attendanceFailed: attendanceFailed,
                       clock: clock ?? DateTime.now,
+                      dayType: dayType,
+                      effectiveHours: hours,
+                      summary: status,
+                      xiaoCaiController: xiaoCaiController,
                     ),
                   Container(
                     decoration: BoxDecoration(
@@ -439,12 +450,20 @@ class _CheckoutEstimate extends StatefulWidget {
     required this.checkIn,
     required this.attendanceFailed,
     required this.clock,
+    required this.effectiveHours,
+    this.dayType,
+    this.summary,
+    this.xiaoCaiController,
   });
 
   final DateTime selectedDate;
   final int? checkIn;
   final bool attendanceFailed;
   final DateTime Function() clock;
+  final double effectiveHours;
+  final String? dayType;
+  final TodayWrapUpSummary? summary;
+  final XiaoCaiController? xiaoCaiController;
 
   @override
   State<_CheckoutEstimate> createState() => _CheckoutEstimateState();
@@ -466,6 +485,7 @@ class _CheckoutEstimateState extends State<_CheckoutEstimate> {
       Duration(minutes: 1) -
           Duration(seconds: now.second, milliseconds: now.millisecond),
       () {
+        if (!mounted) return;
         setState(() {});
         _scheduleMinute();
       },
@@ -495,23 +515,57 @@ class _CheckoutEstimateState extends State<_CheckoutEstimate> {
       int start when minutes < start => '到上班打卡时间后可预估',
       _ => null,
     };
-    return Container(
-      margin: const EdgeInsets.only(bottom: 12),
-      decoration: BoxDecoration(
-        color: Color.alphaBlend(
-          colors.primary.withValues(alpha: dark ? 0.14 : 0.08),
-          colors.surfaceContainerLow,
-        ),
-        border: Border.all(color: colors.outlineVariant),
-        borderRadius: BorderRadius.circular(16),
-      ),
-      child: _Metric(
-        label: '如果现在下班 · 预计工时',
-        value: unavailableText == null && checkIn != null
-            ? WorkTimeCalculator.calculateWorkHours(checkIn, minutes)
-            : null,
-        unavailableText: unavailableText,
-      ),
+    final estimatedHours = unavailableText == null && checkIn != null
+        ? WorkTimeCalculator.calculateWorkHours(checkIn, minutes)
+        : null;
+    final xiaoCai = widget.xiaoCaiController ?? XiaoCaiController.shared;
+
+    return AnimatedBuilder(
+      animation: xiaoCai,
+      builder: (context, _) {
+        Widget buildCard([Widget? bubble]) {
+          return Container(
+            margin: const EdgeInsets.only(bottom: 12),
+            decoration: BoxDecoration(
+              color: Color.alphaBlend(
+                colors.primary.withValues(alpha: dark ? 0.14 : 0.08),
+                colors.surfaceContainerLow,
+              ),
+              border: Border.all(color: colors.outlineVariant),
+              borderRadius: BorderRadius.circular(16),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                _Metric(
+                  label: '如果现在下班 · 预计工时',
+                  value: estimatedHours,
+                  unavailableText: unavailableText,
+                ),
+                if (bubble != null)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+                    child: bubble,
+                  ),
+              ],
+            ),
+          );
+        }
+
+        if (!xiaoCai.enabled) {
+          return buildCard();
+        }
+        final state = XiaoCaiMoodResolver.resolve(
+          now: now,
+          checkInMinutes: checkIn,
+          estimatedHours: estimatedHours,
+          effectiveHours: widget.effectiveHours,
+          dayType: widget.dayType,
+          summary: widget.summary,
+          attendanceFailed: widget.attendanceFailed,
+        );
+        return XiaoCaiPerchedCard(state: state, cardBuilder: buildCard);
+      },
     );
   }
 }

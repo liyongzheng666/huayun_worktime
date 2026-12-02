@@ -40,6 +40,16 @@ class HapticUtils {
     await HapticFeedback.lightImpact();
   }
 
+  /// 长按抚摸「小财」时的连续柔和呼噜震动
+  static Future<void> catPurrPulse() async {
+    if (_mode == HapticMode.off) return;
+    if (_mode == HapticMode.basic) {
+      await HapticFeedback.vibrate();
+      return;
+    }
+    await HapticFeedback.selectionClick();
+  }
+
   /// 中等反馈 - 用于重要操作
   static Future<void> mediumImpact() async {
     if (_mode == HapticMode.off) return;

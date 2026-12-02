@@ -143,6 +143,9 @@ class StorageKeys {
   /// 首次提醒引导完成标记
   static const String reminderGuideShown = 'reminder_guide_shown';
 
+  /// 工时小财桌面陪伴猫开关（默认开启）
+  static const String xiaoCaiEnabled = 'xiao_cai_enabled';
+
   // ============ 辅助方法 ============
   /// 获取日历标记的完整key
   static String calendarMarksKey(String teamNo) =>

@@ -4,17 +4,26 @@ import 'package:flutter/material.dart';
 
 import '../core/theme/app_skin.dart';
 import '../services/app_theme_controller.dart';
+import '../services/xiao_cai_controller.dart';
 import '../utils/haptic_utils.dart';
+import '../utils/xiao_cai_mood.dart';
+import '../widgets/xiao_cai_mascot.dart';
 
 class ThemeSelectionScreen extends StatelessWidget {
-  const ThemeSelectionScreen({super.key, this.controller});
+  const ThemeSelectionScreen({
+    super.key,
+    this.controller,
+    this.xiaoCaiController,
+  });
   final AppThemeController? controller;
+  final XiaoCaiController? xiaoCaiController;
 
   @override
   Widget build(BuildContext context) {
     final themes = controller ?? AppThemeController.shared;
+    final xiaoCai = xiaoCaiController ?? XiaoCaiController.shared;
     return AnimatedBuilder(
-      animation: themes,
+      animation: Listenable.merge([themes, xiaoCai]),
       builder: (context, _) => Scaffold(
         appBar: AppBar(title: const Text('外观与主题')),
         body: SingleChildScrollView(
@@ -70,6 +79,65 @@ class ThemeSelectionScreen extends StatelessWidget {
                     ],
                   );
                 },
+              ),
+              const SizedBox(height: 24),
+              Card(
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 12,
+                  ),
+                  child: Row(
+                    children: [
+                      XiaoCaiAvatar(
+                        mood: XiaoCaiMood.completed,
+                        accentColor: Theme.of(context).colorScheme.primary,
+                        darkMode:
+                            Theme.of(context).brightness == Brightness.dark,
+                        size: const Size(56, 36),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              '工时小财',
+                              style: Theme.of(context).textTheme.titleSmall
+                                  ?.copyWith(fontWeight: FontWeight.w600),
+                            ),
+                            const SizedBox(height: 2),
+                            Text(
+                              '在今日工作台陪伴看工时，轻点互动、长按呼噜',
+                              style: Theme.of(context).textTheme.bodySmall
+                                  ?.copyWith(
+                                    color: Theme.of(
+                                      context,
+                                    ).colorScheme.onSurfaceVariant,
+                                  ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Switch(
+                        key: const ValueKey('xiao-cai-toggle'),
+                        value: xiaoCai.enabled,
+                        onChanged: (value) async {
+                          unawaited(HapticUtils.selectionClick());
+                          final saved = await xiaoCai.setEnabled(value);
+                          if (!saved && context.mounted) {
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              const SnackBar(
+                                content: Text('这次没能记住小财设置，已恢复原来的状态，请再试一次。'),
+                              ),
+                            );
+                          }
+                        },
+                      ),
+                    ],
+                  ),
+                ),
               ),
             ],
           ),

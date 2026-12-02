@@ -113,6 +113,26 @@ class StorageService {
     }
   }
 
+  /// 读取「工时小财」展示开关，默认开启。
+  Future<bool> loadXiaoCaiEnabled() async {
+    final prefs = await SharedPreferences.getInstance();
+    final value = prefs.get(StorageKeys.xiaoCaiEnabled);
+    return value is bool ? value : true;
+  }
+
+  /// 保存「工时小财」展示开关；写盘失败时回读缓存，避免下次启动误用脏值。
+  Future<void> saveXiaoCaiEnabled(bool enabled) async {
+    final prefs = await SharedPreferences.getInstance();
+    try {
+      if (!await prefs.setBool(StorageKeys.xiaoCaiEnabled, enabled)) {
+        throw StateError('工时小财开关保存失败');
+      }
+    } catch (_) {
+      await prefs.reload();
+      rethrow;
+    }
+  }
+
   Future<void> saveBaseTarget(int target) async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setInt(StorageKeys.baseTarget, target);

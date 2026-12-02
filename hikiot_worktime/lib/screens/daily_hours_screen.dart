@@ -713,6 +713,7 @@ class DailyHoursScreenState extends State<DailyHoursScreen>
                     monthHours: _monthHours,
                     attendanceData: _attendanceData,
                     attendanceFailed: _attendanceFailed,
+                    dayType: type,
                     summary: summary,
                     entry: currentWrapUp?.entry,
                     isRefreshing:

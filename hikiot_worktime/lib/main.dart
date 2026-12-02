@@ -8,6 +8,7 @@ import 'screens/disclaimer_dialog.dart';
 import 'services/storage_service.dart';
 import 'services/app_theme_controller.dart';
 import 'services/platform_capabilities.dart';
+import 'services/xiao_cai_controller.dart';
 import 'utils/work_time_calculator.dart';
 import 'utils/date_helper.dart';
 import 'utils/haptic_utils.dart';
@@ -34,6 +35,7 @@ Future<void> main() async {
 
   if (PlatformCapabilities.supportsTodayWrapUp) {
     await AppThemeController.shared.load();
+    await XiaoCaiController.shared.load();
   }
 
   // 捕获所有未处理的异常
