@@ -239,7 +239,11 @@ void main() {
       tester.widget<WeekStrip>(find.byType(WeekStrip)).selectedDate,
     );
     // 用户显式下拉刷新时才重新请求远程考勤。
-    await tester.fling(find.byType(ListView), const Offset(0, 300), 1000);
+    await tester.fling(
+      find.byKey(const ValueKey('work-log-scroll')),
+      const Offset(0, 300),
+      1000,
+    );
     await tester.pumpAndSettle();
     expect(requestedDates, [selectedKey]);
   });

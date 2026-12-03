@@ -1284,26 +1284,35 @@ class WorkLogScreenState extends State<WorkLogScreen> {
           ? const Center(child: CircularProgressIndicator())
           : RefreshIndicator(
               onRefresh: () => _reload(forceAttendance: true),
-              child: ListView(
+              child: SingleChildScrollView(
+                key: const ValueKey('work-log-scroll'),
+                physics: const AlwaysScrollableScrollPhysics(),
                 padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
-                children: [
-                  if (!_bossConfigured) ...[
-                    _buildConfigPrompt(),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    if (!_bossConfigured) ...[
+                      _buildConfigPrompt(),
+                      const SizedBox(height: 12),
+                    ],
+                    RepaintBoundary(
+                      child: WeekStrip(
+                        key: _weekStripKey,
+                        selectedDate: _selectedDate,
+                        onDateSelected: (date) {
+                          if (!_submitting && !_editingSubmitted) {
+                            _selectDate(date);
+                          }
+                        },
+                        loadWeek: _repository.loadWeek,
+                      ),
+                    ),
                     const SizedBox(height: 12),
+                    _buildQuickActionsRow(busy: busy),
+                    const SizedBox(height: 12),
+                    RepaintBoundary(child: _buildReportPreviewCard()),
                   ],
-                  WeekStrip(
-                    key: _weekStripKey,
-                    selectedDate: _selectedDate,
-                    onDateSelected: (date) {
-                      if (!_submitting && !_editingSubmitted) _selectDate(date);
-                    },
-                    loadWeek: _repository.loadWeek,
-                  ),
-                  const SizedBox(height: 12),
-                  _buildQuickActionsRow(busy: busy),
-                  const SizedBox(height: 12),
-                  _buildReportPreviewCard(),
-                ],
+                ),
               ),
             ),
       bottomNavigationBar: _buildSubmitBar(),
@@ -1585,13 +1594,17 @@ class WorkLogScreenState extends State<WorkLogScreen> {
         borderRadius: BorderRadius.circular(16),
         border: Border.all(color: colors.outlineVariant),
       ),
-      clipBehavior: Clip.antiAlias,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           // 上半区：打卡工时与 BOSS 填报状态
           Container(
-            color: headerTint,
+            decoration: BoxDecoration(
+              color: headerTint,
+              borderRadius: const BorderRadius.vertical(
+                top: Radius.circular(15),
+              ),
+            ),
             padding: const EdgeInsets.all(16),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
