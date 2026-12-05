@@ -10,6 +10,7 @@ import '../core/theme/legacy_theme_colors.dart';
 import '../core/theme/theme.dart';
 import '../models/boss_report_status.dart';
 import '../models/today_wrap_up.dart';
+import '../services/boss_credentials_service.dart';
 import '../services/boss_hours_auto_refresh_service.dart';
 import '../services/boss_login_coordinator.dart';
 import '../services/boss_session_runner.dart';
@@ -198,13 +199,39 @@ class WorkLogScreenState extends State<WorkLogScreen> {
     }
   }
 
-  /// 每次进入/回前台核对所选日期，单日刷新不受月缓存15分钟限制。
+  /// 核对所选日期的 BOSS 工时：今天走短窗（30 秒），历史日期复用 15 分钟有效缓存。
   Future<void> refreshBossHoursSilently({
     DateTime? date,
     bool force = false,
   }) async {
     final target = date ?? _selectedDate;
     final seq = ++_bossQuerySeq;
+    final isToday = DateHelper.isSameDay(target, DateHelper.getWorkDate());
+    final effectiveMaxAge = isToday
+        ? _bossAutoRefresh.passiveMaxAge
+        : _bossAutoRefresh.maxAge;
+    if (!force &&
+        await _bossAutoRefresh.hasFreshConfirmedDate(
+          target,
+          maxAge: effectiveMaxAge,
+        )) {
+      if (!mounted ||
+          seq != _bossQuerySeq ||
+          !DateHelper.isSameDay(target, _selectedDate)) {
+        return;
+      }
+      await _readReportedHours();
+      if (mounted &&
+          seq == _bossQuerySeq &&
+          DateHelper.isSameDay(target, _selectedDate) &&
+          (_bossRefreshing || _bossUnavailable)) {
+        setState(() {
+          _bossRefreshing = false;
+          _bossUnavailable = false;
+        });
+      }
+      return;
+    }
     if (mounted && DateHelper.isSameDay(target, _selectedDate)) {
       setState(() {
         _bossRefreshing = true;
@@ -213,7 +240,11 @@ class WorkLogScreenState extends State<WorkLogScreen> {
     }
     var available = false;
     try {
-      final result = await _bossAutoRefresh.refreshDate(target, force: force);
+      final result = await _bossAutoRefresh.refreshDate(
+        target,
+        force: force,
+        maxAge: effectiveMaxAge,
+      );
       available = result.isOk && result.value != null;
       if (!mounted ||
           seq != _bossQuerySeq ||
@@ -240,6 +271,7 @@ class WorkLogScreenState extends State<WorkLogScreen> {
     bool forceBoss = false,
     bool queryBoss = true,
     bool forceAttendance = false,
+    bool refreshWeekStrip = true,
   }) async {
     final seq = ++_loadSeq;
     final showInitialSpinner = !_hasStartedLoading && _draft == null;
@@ -268,8 +300,10 @@ class WorkLogScreenState extends State<WorkLogScreen> {
       // 已经有更新的一次加载在跑，本次结果作废
       if (!mounted || seq != _loadSeq) return;
 
-      // CSV 可能刚被导入、日志可能刚提交，周条上的状态点要跟着更新
-      _weekStripKey.currentState?.refresh();
+      // 仅在导入、强刷或外部数据变动时清空周条缓存；同周内切日期保留周条缓存。
+      if (refreshWeekStrip) {
+        _weekStripKey.currentState?.refresh();
+      }
       setState(() {
         _draft = local.draft;
         _sourceName = sourceName;
@@ -319,7 +353,7 @@ class WorkLogScreenState extends State<WorkLogScreen> {
       return;
     }
     setState(() => _selectedDate = date);
-    await _reload();
+    await _reload(refreshWeekStrip: false);
   }
 
   /// 导入 CSV。
@@ -464,11 +498,16 @@ class WorkLogScreenState extends State<WorkLogScreen> {
         plan,
         scope,
         (value) => preparedIdentity = value,
+        storage: storage,
       );
       final writeIdentity = preparedIdentity;
-      if (writeIdentity == null ||
-          writeIdentity.authRevision != authRevision ||
-          writeIdentity.scope != scope) {
+      if (writeIdentity != null &&
+          (writeIdentity.authRevision != authRevision ||
+              writeIdentity.scope != scope)) {
+        _showMessage('账号尚未确认，请重新登录');
+        return;
+      }
+      if (await storage.loadAuthRevision() != authRevision) {
         _showMessage('账号尚未确认，请重新登录');
         return;
       }
@@ -483,19 +522,28 @@ class WorkLogScreenState extends State<WorkLogScreen> {
         return;
       }
       setState(() => _weeklyProgress = '正在逐日填报…');
-      final completed = await WeeklyReportDialog.runWithProgress(
-        context,
-        () => _submitConfirmedWeek(
-          planner,
-          plan,
-          constants,
-          writeIdentity,
-          storage,
-          balance,
-        ),
-      );
+      final progressStatus = ValueNotifier<String>('正在连接华天后台…');
+      final WeeklyReportSubmitOutcome? completed;
+      try {
+        completed = await WeeklyReportDialog.runWithProgress(
+          context,
+          () => _submitConfirmedWeek(
+            plan,
+            constants,
+            expectedScope: scope,
+            expectedAuthRevision: authRevision,
+            preparedIdentity: writeIdentity,
+            storage: storage,
+            balance: balance,
+            progressStatus: progressStatus,
+          ),
+          status: progressStatus,
+        );
+      } finally {
+        progressStatus.dispose();
+      }
       if (completed == null || !mounted || !widget.isActive) return;
-      await _reload(queryBoss: false);
+      await _readReportedHours();
       if (!mounted || !widget.isActive) return;
       await WeeklyReportDialog.showResult(context, completed);
     } catch (_) {
@@ -534,9 +582,36 @@ class WorkLogScreenState extends State<WorkLogScreen> {
   Future<Map<String, Map<String, String>>?> _prepareWeeklyConstants(
     WeeklyReportPlan plan,
     String scope,
-    void Function(BossWriteIdentity?) onIdentity,
-  ) async {
+    void Function(BossWriteIdentity?) onIdentity, {
+    required StorageService storage,
+  }) async {
     final projects = plan.rows.map((row) => row.entry.projectName).toSet();
+    // 若所有项目本地已存在完整可信配置且当前账号已有已知 BOSS 身份，
+    // 跳过确认前的无头 WebView 冷启动，留到确认提交时的单次会话内直接核验身份。
+    final credentials = BossCredentialsService(storage: storage);
+    final hasKnownBossUser =
+        await credentials.boundUserName(scope) != null ||
+        await credentials.loadForCurrentScope() != null;
+    if (hasKnownBossUser) {
+      final localResult = <String, Map<String, String>>{};
+      var allComplete = true;
+      for (final project in projects) {
+        final local = await WorkLogSubmitService.loadCompleteLocalConstants(
+          project,
+          storage: storage,
+        );
+        if (local == null) {
+          allComplete = false;
+          break;
+        }
+        localResult[project] = local;
+      }
+      if (allComplete) {
+        onIdentity(null);
+        return localResult;
+      }
+    }
+
     final resolved = await BossSessionRunner.run((controller) async {
       final service = WorkLogSubmitService(controller);
       onIdentity(await service.captureWriteIdentity());
@@ -606,28 +681,116 @@ class WorkLogScreenState extends State<WorkLogScreen> {
   }
 
   Future<WeeklyReportSubmitOutcome?> _submitConfirmedWeek(
-    WeeklyReportPlanService planner,
     WeeklyReportPlan approved,
-    Map<String, Map<String, String>> constants,
-    BossWriteIdentity identity,
-    StorageService storage,
-    MonthlyReportBalanceService balance,
-  ) async {
-    final approvedByDate = {
-      for (final row in approved.rows) row.entry.date: row,
-    };
+    Map<String, Map<String, String>> constants, {
+    required String expectedScope,
+    required int expectedAuthRevision,
+    required BossWriteIdentity? preparedIdentity,
+    required StorageService storage,
+    required MonthlyReportBalanceService balance,
+    required ValueNotifier<String> progressStatus,
+  }) async {
+    final ordered = approved.rows.toList()
+      ..sort((a, b) => a.entry.date.compareTo(b.entry.date));
+    final orderedDates = ordered.map((row) => row.entry.date).toList();
+    final approvedToday = DateHelper.getWorkDate(now: balance.now);
+
+    // 仅在进入无头会话前对本次涉及的 1~2 个月做一次快照校验，避免逐日全历史重算。
+    if (!mounted ||
+        !widget.isActive ||
+        await storage.loadAuthRevision() != expectedAuthRevision ||
+        await storage.loadBossCredentialScope() != expectedScope) {
+      return WeeklyReportSubmitOutcome.notStarted(
+        orderedDates,
+        '账号尚未确认，请重新登录',
+      );
+    }
+    final affectedMonths = orderedDates
+        .map((date) => date.substring(0, 7))
+        .toSet();
+    for (final monthKey in affectedMonths) {
+      final snapshot = approved.snapshotsByMonth[monthKey];
+      if (snapshot == null || !await balance.isCurrent(snapshot)) {
+        return WeeklyReportSubmitOutcome.notStarted(
+          orderedDates,
+          '填报数据或会话已变化，请重新核对方案',
+        );
+      }
+    }
+    final batchStartBossRevision = StorageService.bossHoursRevision;
+
     WeeklyReportSubmitOutcome? progress;
+    BossWriteIdentity? liveIdentity;
+    final createdObjectIds = <String, String>{};
+    var batchPersisted = false;
     var closed = false;
-    final result = await BossSessionRunner.run(
+
+    final result = await BossSessionRunner.run<WeeklyReportSubmitOutcome>(
       (controller) async {
         final service = WorkLogSubmitService(
           controller,
           storage: storage,
           monthlyBalanceService: balance,
         );
-        late WeeklyReportPlan current;
+        // 步骤 A：在单次无头会话内实时核验网页账号身份。
+        final identity = await service.captureWriteIdentity();
+        if (identity == null ||
+            identity.scope != expectedScope ||
+            identity.authRevision != expectedAuthRevision ||
+            (preparedIdentity != null && identity != preparedIdentity)) {
+          return WeeklyReportSubmitOutcome.notStarted(
+            orderedDates,
+            '账号尚未确认，请重新登录',
+          );
+        }
+        liveIdentity = identity;
+
+        // 步骤 B：提交前统一并发查 1 次所有待填日期（3 并发异步 XHR），全为 0 才开写。
+        if (!closed) {
+          progressStatus.value = '正在核对 ${ordered.length} 天已填状态…';
+        }
+        final preflight = await service.queryExistingHoursBatch(
+          orderedDates,
+          expectedUserId: identity.userId,
+          stopOnFailure: true,
+          stopOnNonZero: true,
+        );
+        if (!preflight.ok) {
+          return WeeklyReportSubmitOutcome.notStarted(
+            orderedDates,
+            preflight.reason == 'noSession'
+                ? '华天登录已失效，请重新登录后核对'
+                : '未能确认待填日期的已填状态，本次已暂缓，未写入任何日志',
+          );
+        }
+        final alreadyDate = orderedDates.firstWhere(
+          (date) => (preflight.hours[date] ?? 0) > 0,
+          orElse: () => '',
+        );
+        if (alreadyDate.isNotEmpty) {
+          await storage.saveBossHoursForDatesBatch(
+            preflight.hours,
+            expectedRevision: batchStartBossRevision,
+            expectedScope: identity.scope,
+            expectedAuthRevision: identity.authRevision,
+          );
+          batchPersisted = true;
+          return WeeklyReportSubmitOutcome.fromResults(
+            attempted: {
+              alreadyDate: WorkLogSubmitResult(
+                status: WorkLogSubmitStatus.alreadySubmitted,
+                existingHours: preflight.hours[alreadyDate],
+              ),
+            },
+            unattemptedDates: orderedDates.where((d) => d != alreadyDate),
+            message: '$alreadyDate 在华天已有日报，本次未写入任何日志，请刷新后重新生成方案',
+          );
+        }
+
+        // 步骤 C：逐日连续异步写入（遇错即停，中途不重算全历史、不刷盘、不发广播）。
+        var rowIndex = 0;
         final completed = await WeeklyReportSubmitService.submit(
-          rows: approved.rows,
+          rows: ordered,
           isActive: () =>
               !closed && BossSessionRunner.isActionActive(controller),
           onProgress: (snapshot) {
@@ -636,71 +799,132 @@ class WorkLogScreenState extends State<WorkLogScreen> {
             }
           },
           constantsByProject: constants,
-          canSubmit: (completedDates) async {
+          canSubmit: (_) async {
             if (!mounted ||
                 !widget.isActive ||
-                await storage.loadAuthRevision() != identity.authRevision) {
+                !DateHelper.isSameDay(approvedToday, balance.now) ||
+                StorageService.bossHoursRevision != batchStartBossRevision) {
               return false;
             }
-            current = await planner.load();
-            if (!mounted ||
-                !widget.isActive ||
-                current.scope != identity.scope ||
-                current.start != approved.start ||
-                current.blockedReason != null ||
-                current.earlierDate != null ||
-                current.rows.length !=
-                    approved.rows.length - completedDates.length) {
-              return false;
-            }
-            return completedDates.every((date) {
-                  final month = current.snapshotsByMonth[date.substring(0, 7)];
-                  return month?.reportedByDate[date] ==
-                      approvedByDate[date]?.suggested;
-                }) &&
-                current.rows.every((row) {
-                  final original = approvedByDate[row.entry.date];
-                  return original != null &&
-                      !completedDates.contains(row.entry.date) &&
-                      row.actual == original.actual &&
-                      row.suggested == original.suggested &&
-                      jsonEncode(row.entry.toJson()) ==
-                          jsonEncode(original.entry.toJson());
-                });
+            return await storage.loadAuthRevision() == identity.authRevision &&
+                await storage.loadBossCredentialScope() == identity.scope;
           },
           submitRow: (entry, actWork, config) async {
-            final result = await service.submit(
+            rowIndex++;
+            if (!closed) {
+              progressStatus.value =
+                  '正在提交第 $rowIndex/${ordered.length} 份 · ${entry.date}';
+            }
+            final rowResult = await service.submitBatchRowAsync(
               entry: entry,
               actWork: actWork,
               constants: config,
-              monthlyBalance:
-                  current.snapshotsByMonth[entry.date.substring(0, 7)]!,
               identity: identity,
             );
-            if (result.status == WorkLogSubmitStatus.deferred) {
-              await storage.markBossHoursDateChanged(
-                entry.date,
-                expectedScope: identity.scope,
-                expectedAuthRevision: identity.authRevision,
-              );
+            final objectId = rowResult.objectId;
+            if (rowResult.status == WorkLogSubmitStatus.submitted &&
+                objectId != null) {
+              createdObjectIds[entry.date] = objectId;
             }
-            return result;
+            return rowResult;
           },
         );
         if (!closed && BossSessionRunner.isActionActive(controller)) {
           progress = completed;
         }
+
+        // 步骤 D：全部写入结束后统一并发核验 1 次，并一次性批量落盘（每受影响月仅广播 1 次）。
+        final attemptedDates = completed.attempted.keys.toList();
+        if (attemptedDates.isNotEmpty) {
+          if (createdObjectIds.isNotEmpty &&
+              await storage.loadAuthRevision() == identity.authRevision &&
+              await storage.loadBossCredentialScope() == identity.scope) {
+            try {
+              await storage.saveWorkLogObjectIdsBatch(
+                createdObjectIds,
+                scope: identity.scope,
+                userId: identity.userId,
+              );
+            } catch (_) {
+              // 编辑索引写入失败不阻断工时核验落盘。
+            }
+          }
+          final confirmedHours = <String, double>{};
+          final invalidatedDates = <String>[];
+          if (!closed && BossSessionRunner.isActionActive(controller)) {
+            progressStatus.value = '正在统一核验填报结果…';
+            final verified = await service.queryExistingHoursBatch(
+              attemptedDates,
+              expectedUserId: identity.userId,
+              stopOnFailure: false,
+            );
+            for (final date in attemptedDates) {
+              final verifiedHours = verified.hours[date];
+              final rowRes = completed.attempted[date];
+              if (verifiedHours != null &&
+                  verifiedHours.isFinite &&
+                  verifiedHours > 0) {
+                confirmedHours[date] = verifiedHours;
+              } else if (rowRes?.existingHours != null &&
+                  rowRes!.existingHours!.isFinite &&
+                  rowRes.existingHours! > 0) {
+                confirmedHours[date] = rowRes.existingHours!;
+              } else {
+                invalidatedDates.add(date);
+              }
+            }
+          } else {
+            invalidatedDates.addAll(attemptedDates);
+          }
+          await storage.saveBossHoursForDatesBatch(
+            confirmedHours,
+            invalidatedDates: invalidatedDates,
+            expectedRevision: batchStartBossRevision,
+            expectedScope: identity.scope,
+            expectedAuthRevision: identity.authRevision,
+          );
+          batchPersisted = true;
+        }
         return completed;
       },
-      expectedScope: identity.scope,
+      expectedScope: expectedScope,
       actionTimeout: const Duration(minutes: 5),
     );
     closed = true;
+
+    // 若外层超时或中断导致步骤 D 未执行，兜底批量保存已拿到的记录 ID 并令已尝试日期缓存失效。
+    final capturedIdentity = liveIdentity;
+    final interruptedAttempted = progress?.attempted.keys.toList() ?? const [];
+    if (!batchPersisted &&
+        capturedIdentity != null &&
+        (createdObjectIds.isNotEmpty || interruptedAttempted.isNotEmpty)) {
+      try {
+        if (createdObjectIds.isNotEmpty &&
+            await storage.loadAuthRevision() == capturedIdentity.authRevision &&
+            await storage.loadBossCredentialScope() == capturedIdentity.scope) {
+          await storage.saveWorkLogObjectIdsBatch(
+            createdObjectIds,
+            scope: capturedIdentity.scope,
+            userId: capturedIdentity.userId,
+          );
+        }
+        if (interruptedAttempted.isNotEmpty) {
+          await storage.saveBossHoursForDatesBatch(
+            const {},
+            invalidatedDates: interruptedAttempted,
+            expectedRevision: batchStartBossRevision,
+            expectedScope: capturedIdentity.scope,
+            expectedAuthRevision: capturedIdentity.authRevision,
+          );
+        }
+      } catch (_) {}
+    }
+
     if (!mounted) return null;
     return result.value ??
         progress ??
         WeeklyReportSubmitOutcome.notStarted(
-          approvedByDate.keys,
+          orderedDates,
           result.status == BossSessionStatus.noSession
               ? '华天登录已失效，请重新登录后核对'
               : '未能开始逐日填报，请刷新后核对方案',
@@ -1283,7 +1507,7 @@ class WorkLogScreenState extends State<WorkLogScreen> {
           : _loading
           ? const Center(child: CircularProgressIndicator())
           : RefreshIndicator(
-              onRefresh: () => _reload(forceAttendance: true),
+              onRefresh: () => _reload(forceAttendance: true, forceBoss: true),
               child: SingleChildScrollView(
                 key: const ValueKey('work-log-scroll'),
                 physics: const AlwaysScrollableScrollPhysics(),

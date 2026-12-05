@@ -272,4 +272,84 @@ void main() {
     expect((await monthly).hours['2026-09-04'], 12);
     expect((await storage.loadBossHours('2026-09'))['2026-09-04'], 12);
   });
+
+  test('指定 15 分钟窗口时历史日期 30 秒后仍零网络复用，过期或 force 才重查', () async {
+    var clock = now;
+    var requests = 0;
+    final service = BossHoursAutoRefreshService(
+      storage: storage,
+      now: () => clock,
+      loadDay: (_) async {
+        requests++;
+        return const BossSessionResult(BossSessionStatus.ok, 8);
+      },
+    );
+    await service.refreshDate(date, maxAge: service.maxAge);
+    expect(requests, 1);
+
+    clock = clock.add(const Duration(minutes: 5));
+    expect(
+      await service.hasFreshConfirmedDate(date, maxAge: service.maxAge),
+      isTrue,
+    );
+    expect((await service.refreshDate(date, maxAge: service.maxAge)).value, 8);
+    expect(requests, 1);
+
+    clock = clock.add(const Duration(minutes: 11));
+    expect(
+      await service.hasFreshConfirmedDate(date, maxAge: service.maxAge),
+      isFalse,
+    );
+    await service.refreshDate(date, maxAge: service.maxAge);
+    expect(requests, 2);
+
+    await service.refreshDate(date, force: true, maxAge: service.maxAge);
+    expect(requests, 3);
+  });
+
+  test('saveBossHoursForDatesBatch 同月多日写入仅触发一次广播且正确处理失效日期', () async {
+    final scope = (await storage.loadBossCredentialScope())!;
+    final authRev = await storage.loadAuthRevision();
+    await storage.saveBossHours(
+      '2026-09',
+      const {'2026-09-01': 8.0, '2026-09-02': 8.0, '2026-09-03': 8.0},
+      refreshedAt: now,
+      expectedScope: scope,
+      expectedAuthRevision: authRev,
+    );
+    var notifications = 0;
+    void listener() => notifications++;
+    StorageService.bossHoursChanges.addListener(listener);
+    addTearDown(() => StorageService.bossHoursChanges.removeListener(listener));
+
+    await storage.saveBossHoursForDatesBatch(
+      const {'2026-09-01': 8.5, '2026-09-02': 9.0},
+      invalidatedDates: const ['2026-09-03'],
+      refreshedAt: now,
+      expectedScope: scope,
+      expectedAuthRevision: authRev,
+    );
+
+    expect(notifications, 1);
+    final snapshot = await storage.loadBossMonthSnapshot(
+      '2026-09',
+      now: now,
+      expectedScope: scope,
+    );
+    expect(snapshot.hours['2026-09-01'], 8.5);
+    expect(snapshot.hours['2026-09-02'], 9.0);
+    expect(snapshot.confirmedDates.contains('2026-09-01'), isTrue);
+    expect(snapshot.confirmedDates.contains('2026-09-02'), isTrue);
+    expect(snapshot.confirmedDates.contains('2026-09-03'), isFalse);
+
+    await storage.saveWorkLogObjectIdsBatch(
+      const {'2026-09-01': 'WORKLOG_1', '2026-09-02': 'WORKLOG_2'},
+      scope: scope,
+      userId: 'user-1',
+    );
+    expect(await storage.loadWorkLogObjectId('2026-09-01'), 'WORKLOG_1');
+    expect(await storage.loadWorkLogObjectId('2026-09-02'), 'WORKLOG_2');
+    expect(await storage.ownsWorkLog('WORKLOG_1', scope, 'user-1'), isTrue);
+    expect(await storage.ownsWorkLog('WORKLOG_2', scope, 'user-1'), isTrue);
+  });
 }

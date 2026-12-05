@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 import '../models/monthly_report_balance.dart';
@@ -27,17 +28,31 @@ class WeeklyReportDialog {
 
   static Future<T> runWithProgress<T>(
     BuildContext context,
-    Future<T> Function() run,
-  ) async {
+    Future<T> Function() run, {
+    ValueListenable<String>? status,
+  }) async {
     final navigator = Navigator.of(context, rootNavigator: true);
     final route = DialogRoute<void>(
       context: context,
       barrierDismissible: false,
-      builder: (_) => const PopScope(
+      builder: (_) => PopScope(
         canPop: false,
         child: AlertDialog(
-          title: Text('正在填报周日报'),
-          content: LinearProgressIndicator(),
+          title: const Text('正在填报周日报'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              if (status != null) ...[
+                ValueListenableBuilder<String>(
+                  valueListenable: status,
+                  builder: (_, text, _) => Text(text),
+                ),
+                const SizedBox(height: 12),
+              ],
+              const LinearProgressIndicator(),
+            ],
+          ),
         ),
       ),
     );

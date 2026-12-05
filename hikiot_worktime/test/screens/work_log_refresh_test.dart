@@ -356,4 +356,67 @@ void main() {
     expect(_hasBossListeners, isFalse);
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets('历史日期在 15 分钟有效缓存内切换不重查 BOSS、不清空周条，下拉强刷才重查', (tester) async {
+    final historyDate = today.weekday > 1
+        ? today.subtract(const Duration(days: 1))
+        : today.add(const Duration(days: 1));
+    final historyKey = DateHelper.formatDate(historyDate);
+    final historyMonth = DateHelper.formatMonth(historyDate);
+    // 写入 5 分钟前（已超过 30 秒短窗、但仍在 15 分钟月缓存内）的已归属确认缓存。
+    await StorageService().saveBossHours(
+      historyMonth,
+      {historyKey: 8.5},
+      refreshedAt: DateTime.now().subtract(const Duration(minutes: 5)),
+      expectedScope: scope,
+      expectedAuthRevision: revision,
+    );
+
+    final bossRequested = <String>[];
+    final repository = _CountingWorkLogRepository(
+      loadWorkHours: (_) async => const WorkLogHours(hours: 8),
+    );
+    await tester.binding.setSurfaceSize(const Size(900, 1300));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.pumpWidget(
+      MaterialApp(
+        home: WorkLogScreen(
+          repository: repository,
+          bossAutoRefresh: BossHoursAutoRefreshService(
+            loadDay: (d) async {
+              bossRequested.add(DateHelper.formatDate(d));
+              return const BossSessionResult(BossSessionStatus.ok, 8.5);
+            },
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    // 等待初次停留在今天时的异步 BOSS 刷新与缓存回写彻底落定。
+    await tester.pump(const Duration(milliseconds: 100));
+    await tester.pumpAndSettle();
+    bossRequested.clear();
+    final weekCallsBeforeSwitch = repository.weekCalls;
+
+    await tester.tap(
+      find.descendant(
+        of: find.byType(WeekStrip),
+        matching: find.text('${historyDate.day}'),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(bossRequested, isEmpty);
+    expect(repository.weekCalls, weekCallsBeforeSwitch);
+    expect(reportedText(tester), '8.50 小时');
+
+    // 手动下拉刷新时应强制重查 BOSS 工时。
+    await tester.fling(
+      find.byKey(const ValueKey('work-log-scroll')),
+      const Offset(0, 300),
+      1000,
+    );
+    await tester.pumpAndSettle();
+    expect(bossRequested, [historyKey]);
+  });
 }

@@ -311,4 +311,106 @@ class WorkLogSubmitScript {
       })();
     ''';
   }
+
+  /// 生成周报批量提交专用的异步保存脚本（不阻塞 WebView 线程）。
+  ///
+  /// [skipPreflight] 为 true 时跳过本脚本内的前置 `GetWorkHours`（调用方已于同会话统一并发查过）；
+  /// 保存响应异常时仍自动异步复查一次当天工时，避免网络抖动导致重复提交。
+  static String buildAsyncSave({
+    required Map<String, dynamic> workLogData,
+    required String dateStr,
+    String? expectedUserId,
+    required String captureStoreName,
+    bool skipPreflight = false,
+    int requestTimeoutMs = 15000,
+  }) {
+    final dataJson = jsonEncode(jsonEncode(workLogData));
+
+    return '''
+      (async function() {
+        ${BossSessionScript.sessionPreamble(captureStoreName: captureStoreName)}
+        ${BossSessionScript.asyncCallPreamble()}
+        ${WorkLogBossHours.pickUsedPreamble}
+
+        var WORKLOG_DATA = $dataJson;
+        var DATE = ${jsonEncode(dateStr)};
+        var HOURS_SERVICE_URI = ${jsonEncode(WorkLogBossHours.hoursServiceUri)};
+        var SAVE_SERVICE_URI = ${jsonEncode(saveServiceUri)};
+        var TIMEOUT_MS = $requestTimeoutMs;
+
+        var para = bossFindPara();
+        if (!para || (${jsonEncode(expectedUserId)} !== null && para.UserID !== ${jsonEncode(expectedUserId)})) return ${BossSessionScript.noSessionResult};
+
+        async function queryUsedHoursAsync() {
+          var result = await bossCallAsync(para, HOURS_SERVICE_URI, { SelectDate: DATE }, TIMEOUT_MS);
+          if (!result.ok) {
+            return { ok: false, cause: result.reason || 'network' };
+          }
+          var used = pickUsed(result.data);
+          if (used === null) return { ok: false, cause: 'parse' };
+          return { ok: true, used: used };
+        }
+
+        if (${!skipPreflight}) {
+          var before = await queryUsedHoursAsync();
+          if (!before.ok) {
+            return JSON.stringify({
+              ok: false,
+              deferred: true,
+              reason: 'preflightUnavailable',
+              cause: before.cause,
+              message: '网络通信不稳定，未能确认当天是否已提交，本次已暂缓'
+            });
+          }
+          if (before.used > 0) {
+            return JSON.stringify({
+              ok: false,
+              alreadySubmitted: true,
+              reason: 'alreadySubmitted',
+              existingHours: before.used,
+              message: '当天已有工作日志，本次未重复提交'
+            });
+          }
+        }
+
+        var res = await bossCallAsync(para, SAVE_SERVICE_URI, {
+          workLogData: WORKLOG_DATA,
+          ctrlEvent: { o: { id: 'guid0' } }
+        }, TIMEOUT_MS);
+
+        var objectId = (res.ok && typeof res.data === 'string') ? res.data : null;
+        if (objectId && objectId.indexOf('WORKLOG_') === 0) {
+          return JSON.stringify({
+            ok: true,
+            objectId: objectId
+          });
+        }
+
+        var after = await queryUsedHoursAsync();
+        if (after.ok && after.used > 0) {
+          return JSON.stringify({
+            ok: true,
+            recovered: true,
+            existingHours: after.used,
+            message: '提交响应未返回，但已确认当天日志存在'
+          });
+        }
+        if (!after.ok) {
+          return JSON.stringify({
+            ok: false,
+            deferred: true,
+            reason: 'submitResultUnknown',
+            cause: res.reason || after.cause,
+            message: '网络通信不稳定，提交结果暂时无法确认，请勿立即重试'
+          });
+        }
+        return JSON.stringify({
+          ok: false,
+          failed: true,
+          reason: res.reason || 'unexpected',
+          message: (res.message || res.text || '').substring(0, 300)
+        });
+      })();
+    ''';
+  }
 }

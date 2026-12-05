@@ -15,6 +15,23 @@ import 'boss_session_script.dart';
 ///
 /// 在WebView内复用网页已认证的会话，业务请求的上下文与认证协议不搬到Dart。
 /// 用户选择记住的登录密码由独立安全存储管理，不作为原生业务请求上下文使用。
+/// 批量查询指定日期 BOSS 已填工时的结果。
+class BossDatesQueryResult {
+  const BossDatesQueryResult({
+    required this.ok,
+    this.hours = const {},
+    this.failed = const [],
+    this.reason,
+  });
+
+  final bool ok;
+
+  /// 已成功查询到的日期 → 工时（包含 0，明确区分「已确认未填」与「查询失败」）。
+  final Map<String, double> hours;
+  final List<String> failed;
+  final String? reason;
+}
+
 class WorkLogBossHours {
   WorkLogBossHours._();
 
@@ -247,6 +264,172 @@ class WorkLogBossHours {
       return result;
     } catch (_) {
       return null;
+    }
+  }
+
+  /// 生成并发查询指定日期列表已填工时的异步脚本（至多 3 并发异步 XHR）。
+  ///
+  /// [stopOnFailure] 为 true 时任一日查询失败立即停止派发（用于提交前防重）；
+  /// 为 false 时尽量查完所有日期以便提交后保留全部已确认结果。
+  /// [stopOnNonZero] 为 true 时查到任一日已有工时即停止派发，加速前置拦截。
+  static String buildFetchDatesScript({
+    required List<String> dates,
+    String? expectedUserId,
+    required String captureStoreName,
+    bool stopOnFailure = true,
+    bool stopOnNonZero = false,
+    int requestTimeoutMs = 10000,
+    int timeoutMs = 25000,
+  }) {
+    if (requestTimeoutMs <= 0 || timeoutMs <= 0) {
+      throw ArgumentError('查询超时必须大于0');
+    }
+    final uniqueDates = dates.toSet().toList()..sort();
+
+    return '''
+      (async function() {
+        ${BossSessionScript.sessionPreamble(captureStoreName: captureStoreName)}
+        ${BossSessionScript.asyncCallPreamble()}
+        $pickUsedPreamble
+
+        var DATES = ${jsonEncode(uniqueDates)};
+        var HOURS_SERVICE_URI = ${jsonEncode(hoursServiceUri)};
+        var STOP_ON_FAILURE = ${stopOnFailure ? 'true' : 'false'};
+        var STOP_ON_NON_ZERO = ${stopOnNonZero ? 'true' : 'false'};
+
+        var para = bossFindPara();
+        if (!para || (${jsonEncode(expectedUserId)} !== null && para.UserID !== ${jsonEncode(expectedUserId)})) return ${BossSessionScript.noSessionResult};
+
+        var hours = {};
+        var failed = [];
+        var nextIndex = 0;
+        var deadline = Date.now() + $timeoutMs;
+        var stopped = false;
+        var foundNonZero = false;
+
+        async function readDate(dateStr) {
+          var remaining = deadline - Date.now();
+          if (remaining <= 0) return null;
+          var res = await bossCallAsync(
+            para,
+            HOURS_SERVICE_URI,
+            { SelectDate: dateStr },
+            Math.min($requestTimeoutMs, remaining)
+          );
+          if (!res.ok) return null;
+          return pickUsed(res.data);
+        }
+
+        async function worker() {
+          while (!stopped && nextIndex < DATES.length) {
+            var dateStr = DATES[nextIndex++];
+            var used = await readDate(dateStr);
+            if (used === null) {
+              failed.push(dateStr);
+              if (STOP_ON_FAILURE) {
+                stopped = true;
+                return;
+              }
+              continue;
+            }
+            hours[dateStr] = used;
+            if (STOP_ON_NON_ZERO && used > 0) {
+              foundNonZero = true;
+              stopped = true;
+              return;
+            }
+          }
+        }
+
+        var concurrency = Math.min(3, DATES.length);
+        var workers = [];
+        for (var w = 0; w < concurrency; w++) workers.push(worker());
+        await Promise.all(workers);
+        failed.sort();
+
+        var queriedCount = Object.keys(hours).length;
+        var ok = failed.length === 0 && (foundNonZero || queriedCount === DATES.length);
+        return JSON.stringify({
+          ok: ok,
+          hours: hours,
+          failed: failed
+        });
+      })();
+    ''';
+  }
+
+  /// 通过异步 JS 桥接并发查询指定日期列表的 BOSS 已填工时。
+  static Future<String?> fetchDates({
+    required InAppWebViewController controller,
+    required List<String> dates,
+    String? expectedUserId,
+    required String captureStoreName,
+    bool stopOnFailure = true,
+    bool stopOnNonZero = false,
+    Duration timeout = const Duration(seconds: 30),
+  }) async {
+    if (dates.isEmpty) {
+      return jsonEncode({'ok': true, 'hours': {}, 'failed': []});
+    }
+    final script = buildFetchDatesScript(
+      dates: dates,
+      expectedUserId: expectedUserId,
+      captureStoreName: captureStoreName,
+      stopOnFailure: stopOnFailure,
+      stopOnNonZero: stopOnNonZero,
+    );
+    final CallAsyncJavaScriptResult? result;
+    try {
+      result = await controller
+          .callAsyncJavaScript(functionBody: 'return await $script')
+          .timeout(timeout);
+    } catch (_) {
+      return null;
+    }
+    if (result == null || result.error != null || result.value is! String) {
+      return null;
+    }
+    return result.value as String;
+  }
+
+  /// 解析批量日期工时查询结果，保留已确认的 0 工时与失败列表。
+  static BossDatesQueryResult parseDatesResult(String? raw) {
+    if (raw == null || raw.isEmpty) {
+      return const BossDatesQueryResult(ok: false, reason: 'empty');
+    }
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map) {
+        return const BossDatesQueryResult(ok: false, reason: 'invalid');
+      }
+      final reason = decoded['reason']?.toString();
+      final rawHours = decoded['hours'];
+      final hours = <String, double>{};
+      if (rawHours is Map) {
+        for (final entry in rawHours.entries) {
+          final value = entry.value;
+          final parsed = value is num
+              ? value.toDouble()
+              : double.tryParse('$value');
+          if (parsed == null || !parsed.isFinite || parsed < 0) {
+            return const BossDatesQueryResult(ok: false, reason: 'parse');
+          }
+          hours['${entry.key}'] = parsed;
+        }
+      }
+      final rawFailed = decoded['failed'];
+      final failed = rawFailed is List
+          ? rawFailed.map((e) => '$e').toList()
+          : const <String>[];
+      final ok = decoded['ok'] == true && failed.isEmpty;
+      return BossDatesQueryResult(
+        ok: ok,
+        hours: Map.unmodifiable(hours),
+        failed: List.unmodifiable(failed),
+        reason: reason,
+      );
+    } catch (_) {
+      return const BossDatesQueryResult(ok: false, reason: 'parse');
     }
   }
 }

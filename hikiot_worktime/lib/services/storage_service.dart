@@ -756,6 +756,32 @@ class StorageService {
     await prefs.setString(StorageKeys.workLogObjectIds, jsonEncode(all));
   }
 
+  /// 批量记住多条创建成功的 BOSS 日志 ID 及归属，避免循环内反复解码写盘。
+  Future<void> saveWorkLogObjectIdsBatch(
+    Map<String, String> dateToObjectId, {
+    required String scope,
+    required String userId,
+  }) async {
+    if (dateToObjectId.isEmpty) return;
+    final valid = <String, String>{
+      for (final entry in dateToObjectId.entries)
+        if (entry.key.isNotEmpty && entry.value.startsWith('WORKLOG_'))
+          entry.key: entry.value,
+    };
+    if (valid.isEmpty) return;
+    final prefs = await SharedPreferences.getInstance();
+    final owner = jsonEncode([scope, userId]);
+    for (final objectId in valid.values) {
+      final ownerKey = '${StorageKeys.workLogObjectIds}.owner.$objectId';
+      if (!prefs.containsKey(ownerKey)) {
+        await prefs.setString(ownerKey, owner);
+      }
+    }
+    final all = await loadWorkLogObjectIds();
+    all.addAll(valid);
+    await prefs.setString(StorageKeys.workLogObjectIds, jsonEncode(all));
+  }
+
   /// 原始业务 ID 不能证明账号归属。只接受当前会话创建或在网页确认过的记录。
   Future<void> bindWorkLogOwner(String id, String scope, String userId) async {
     final prefs = await SharedPreferences.getInstance();
@@ -1098,6 +1124,123 @@ class StorageService {
       await _finishBossIdentityWrite(prefs, monthKey, [date], identity);
       _bossDayRevisions[date] = ++_bossHoursRevision;
       _bossHoursChanges.changed(monthKey);
+    });
+  }
+
+  /// 批量落盘多日 BOSS 已填工时与待核验失效日期，每个受影响月份仅触发一次广播。
+  Future<void> saveBossHoursForDatesBatch(
+    Map<String, double> hoursByDate, {
+    Iterable<String> invalidatedDates = const [],
+    DateTime? refreshedAt,
+    int? expectedRevision,
+    String? expectedScope,
+    int? expectedAuthRevision,
+  }) {
+    final validHoursByMonth = <String, Map<String, double>>{};
+    for (final entry in hoursByDate.entries) {
+      final date = entry.key;
+      final hours = entry.value;
+      if (date.length != 10 ||
+          DateTime.tryParse(date) == null ||
+          !hours.isFinite ||
+          hours < 0) {
+        continue;
+      }
+      final monthKey = date.substring(0, 7);
+      (validHoursByMonth[monthKey] ??= {})[date] = hours;
+    }
+    final invalidByMonth = <String, Set<String>>{};
+    for (final date in invalidatedDates) {
+      if (date.length != 10 || DateTime.tryParse(date) == null) continue;
+      final monthKey = date.substring(0, 7);
+      if (validHoursByMonth[monthKey]?.containsKey(date) == true) continue;
+      (invalidByMonth[monthKey] ??= {}).add(date);
+    }
+    final months = <String>{
+      ...validHoursByMonth.keys,
+      ...invalidByMonth.keys,
+    }.toList()..sort();
+    if (months.isEmpty) return Future<void>.value();
+
+    return _queueBossWrite(() async {
+      final identity = await _bossWriteIdentity(
+        expectedScope,
+        expectedAuthRevision,
+      );
+      if (identity == null) return;
+      final prefs = await SharedPreferences.getInstance();
+      final confirmedAt = (refreshedAt ?? DateTime.now()).toIso8601String();
+
+      for (final monthKey in months) {
+        final monthHours = validHoursByMonth[monthKey] ?? const {};
+        final monthInvalid = invalidByMonth[monthKey] ?? const <String>{};
+        final confirmedDates = <String>[];
+        var changed = false;
+
+        if (monthHours.isNotEmpty) {
+          final all = await loadBossHours(monthKey);
+          for (final entry in monthHours.entries) {
+            final date = entry.key;
+            if (expectedRevision != null &&
+                (_bossDayRevisions[date] ?? 0) > expectedRevision) {
+              continue;
+            }
+            all[date] = entry.value;
+            confirmedDates.add(date);
+          }
+          if (confirmedDates.isNotEmpty) {
+            await _writeBossHours(monthKey, all);
+            for (final date in confirmedDates) {
+              await prefs.setString(
+                StorageKeys.bossHoursDateConfirmedAtKey(date),
+                confirmedAt,
+              );
+            }
+            await _finishBossIdentityWrite(
+              prefs,
+              monthKey,
+              confirmedDates,
+              identity,
+            );
+            changed = true;
+          }
+        }
+
+        final invalidatedApplied = <String>[];
+        if (monthInvalid.isNotEmpty) {
+          final owners = _readBossHoursOwners(prefs, monthKey);
+          final clearOwnerDates = <String>[];
+          for (final date in monthInvalid) {
+            final wasConfirmed = await hasBossHoursForDate(date);
+            await prefs.remove(StorageKeys.bossHoursDateConfirmedAtKey(date));
+            if (expectedScope == null ||
+                expectedAuthRevision == null ||
+                owners[date] != expectedScope) {
+              clearOwnerDates.add(date);
+            }
+            invalidatedApplied.add(date);
+            if (wasConfirmed) changed = true;
+          }
+          await prefs.remove(StorageKeys.bossHoursProofVersionKey(monthKey));
+          await prefs.remove(StorageKeys.bossHoursRefreshedAtKey(monthKey));
+          if (clearOwnerDates.isNotEmpty) {
+            await _writeBossHoursOwners(prefs, monthKey, clearOwnerDates, null);
+          }
+        }
+
+        if (confirmedDates.isNotEmpty || invalidatedApplied.isNotEmpty) {
+          final revision = ++_bossHoursRevision;
+          for (final date in confirmedDates) {
+            _bossDayRevisions[date] = revision;
+          }
+          for (final date in invalidatedApplied) {
+            _bossDayRevisions[date] = revision;
+          }
+          if (changed) {
+            _bossHoursChanges.changed(monthKey);
+          }
+        }
+      }
     });
   }
 

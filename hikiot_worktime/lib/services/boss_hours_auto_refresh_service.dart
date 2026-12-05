@@ -252,11 +252,34 @@ class BossHoursAutoRefreshService {
     }
   }
 
-  /// 被动页面读取可复用30秒内同身份的确认；force绕过缓存和失败退避。
+  /// 检查指定日期本地缓存是否仍在有效期内且归属一致，用于浏览历史日期时零网络复用。
+  Future<bool> hasFreshConfirmedDate(
+    DateTime date, {
+    Duration? maxAge,
+  }) async {
+    final identity = await _identity();
+    if (identity == null) return false;
+    final normalized = DateTime(date.year, date.month, date.day);
+    final dateKey = DateHelper.formatDate(normalized);
+    final snapshot = await _snapshot(
+      identity,
+      dateKey.substring(0, 7),
+      age: maxAge ?? passiveMaxAge,
+    );
+    if (!await _isCurrent(identity)) return false;
+    return snapshot.isValid &&
+        snapshot.consistent &&
+        snapshot.revision == StorageService.bossHoursRevision &&
+        snapshot.confirmedDates.contains(dateKey) &&
+        snapshot.ownedDates.contains(dateKey);
+  }
+
+  /// 被动页面读取可复用短窗或指定有效期内的同身份确认；force绕过缓存和失败退避。
   /// 同轮force只保留一轮后续查询，不按点击次数串行排队。
   Future<BossSessionResult<double>> refreshDate(
     DateTime date, {
     bool force = false,
+    Duration? maxAge,
   }) async {
     final identity = await _identity();
     if (identity == null) {
@@ -276,14 +299,15 @@ class BossHoursAutoRefreshService {
         );
       }
     }
-    return _refreshDayScoped(identity, normalized, force);
+    return _refreshDayScoped(identity, normalized, force, maxAge: maxAge);
   }
 
   Future<BossSessionResult<double>> _refreshDayScoped(
     _QueryIdentity identity,
     DateTime date,
-    bool force,
-  ) {
+    bool force, {
+    Duration? maxAge,
+  }) {
     final dateKey = DateHelper.formatDate(date);
     final key = '${identity.key}/$dateKey';
     final running = _dayInFlight[key];
@@ -298,13 +322,21 @@ class BossHoursAutoRefreshService {
       late final Future<BossSessionResult<double>> trailing;
       trailing = running.future.then((_) {
         if (identical(_trailingDay[key], trailing)) _trailingDay.remove(key);
-        return _refreshDayScoped(identity, date, true);
+        return _refreshDayScoped(identity, date, true, maxAge: maxAge);
       });
       _trailingDay[key] = trailing;
       return trailing;
     }
     final query = _DayQuery(force, StorageService.bossHoursRevision);
-    query.future = _refreshDay(identity, date, dateKey, key, force, query);
+    query.future = _refreshDay(
+      identity,
+      date,
+      dateKey,
+      key,
+      force,
+      query,
+      maxAge: maxAge,
+    );
     _dayInFlight[key] = query;
     query.future.whenComplete(() {
       if (identical(_dayInFlight[key], query)) _dayInFlight.remove(key);
@@ -318,8 +350,9 @@ class BossHoursAutoRefreshService {
     String dateKey,
     String key,
     bool force,
-    _DayQuery query,
-  ) async {
+    _DayQuery query, {
+    Duration? maxAge,
+  }) async {
     try {
       if (!await _isCurrent(identity)) {
         return const BossSessionResult(BossSessionStatus.failed);
@@ -330,7 +363,7 @@ class BossHoursAutoRefreshService {
         final snapshot = await _snapshot(
           identity,
           dateKey.substring(0, 7),
-          age: passiveMaxAge,
+          age: maxAge ?? passiveMaxAge,
         );
         if (!await _isCurrent(identity)) {
           return const BossSessionResult(BossSessionStatus.failed);

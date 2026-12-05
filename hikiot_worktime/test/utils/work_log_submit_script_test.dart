@@ -5,6 +5,8 @@ import 'package:hikiot_worktime/utils/work_log_csv_parser.dart';
 import 'package:hikiot_worktime/utils/work_log_request_capture.dart';
 import 'package:hikiot_worktime/utils/work_log_submit_script.dart';
 
+import '../support/javascript_runner.dart';
+
 void main() {
   const entry = WorkLogEntry(
     date: '2026-08-05',
@@ -339,6 +341,98 @@ void main() {
     test('传入什么就填什么，不擅自改写', () {
       final data = build(entry, projectName: '另一个项目');
       expect(data['PROJECTNAME'], '另一个项目');
+    });
+  });
+
+  group('周报异步保存脚本 buildAsyncSave', () {
+    test('skipPreflight=true 使用异步 XHR 直接保存，不发多余前置 GetWorkHours', () {
+      final script = WorkLogSubmitScript.buildAsyncSave(
+        workLogData: build(entry),
+        dateStr: entry.date,
+        expectedUserId: 'u1',
+        captureStoreName: '__store',
+        skipPreflight: true,
+      );
+      expect(script.contains('Password'), isFalse);
+      final actual = runJavaScript('''
+        var window = {frames:[], HoteamUI:{Security:{LoginPara:{UserID:'u1',LoginID:'l1'}}}, __store:[{body:JSON.stringify({para:{UserID:'u1',LoginID:'l1'}})}]};
+        var calls = [], synchronous = 0;
+        class XMLHttpRequest {
+          open(m, u, async) { this.async = async; }
+          setRequestHeader() {}
+          send(raw) {
+            if (!this.async) synchronous++;
+            var uri = JSON.parse(raw).para.ServiceUri;
+            calls.push(uri);
+            this.status = 200;
+            this.responseText = JSON.stringify({d: JSON.stringify({d: 'WORKLOG_ASYNC_OK'})});
+            setTimeout(() => this.onload(), 0);
+          }
+        }
+        var pending = $script
+        Promise.resolve(pending).then(raw => console.log(JSON.stringify({res: JSON.parse(raw), calls, synchronous})));
+      ''');
+      expect(actual['synchronous'], 0);
+      expect(actual['calls'], [WorkLogSubmitScript.saveServiceUri]);
+      expect(actual['res']['ok'], isTrue);
+      expect(actual['res']['objectId'], 'WORKLOG_ASYNC_OK');
+    });
+
+    test('保存响应异常时自动异步复查 GetWorkHours，查到工时按 recovered 成功处理', () {
+      final script = WorkLogSubmitScript.buildAsyncSave(
+        workLogData: build(entry),
+        dateStr: entry.date,
+        expectedUserId: 'u1',
+        captureStoreName: '__store',
+        skipPreflight: true,
+      );
+      final actual = runJavaScript('''
+        var window = {frames:[], HoteamUI:{Security:{LoginPara:{UserID:'u1',LoginID:'l1'}}}, __store:[{body:JSON.stringify({para:{UserID:'u1',LoginID:'l1'}})}]};
+        var calls = [];
+        class XMLHttpRequest {
+          open() {} setRequestHeader() {}
+          send(raw) {
+            var uri = JSON.parse(raw).para.ServiceUri;
+            calls.push(uri);
+            if (uri === ${jsonEncode(WorkLogSubmitScript.saveServiceUri)}) {
+              setTimeout(() => this.onerror(), 0);
+              return;
+            }
+            this.status = 200;
+            this.responseText = JSON.stringify({d: JSON.stringify({d: [24, 8.5, 15.5]})});
+            setTimeout(() => this.onload(), 0);
+          }
+        }
+        var pending = $script
+        Promise.resolve(pending).then(raw => console.log(JSON.stringify({res: JSON.parse(raw), calls})));
+      ''');
+      expect(actual['calls'], [
+        WorkLogSubmitScript.saveServiceUri,
+        'Hoteam.InforCenter.WorkReportService.GetWorkHours',
+      ]);
+      expect(actual['res']['ok'], isTrue);
+      expect(actual['res']['recovered'], isTrue);
+      expect(actual['res']['existingHours'], 8.5);
+    });
+
+    test('expectedUserId 不匹配时拒绝发起任何请求', () {
+      final script = WorkLogSubmitScript.buildAsyncSave(
+        workLogData: build(entry),
+        dateStr: entry.date,
+        expectedUserId: 'userA',
+        captureStoreName: '__store',
+        skipPreflight: true,
+      );
+      final actual = runJavaScript('''
+        var window = {frames:[], HoteamUI:{Security:{LoginPara:{UserID:'userB',LoginID:'l1'}}}, __store:[{body:JSON.stringify({para:{UserID:'userB',LoginID:'l1'}})}]};
+        var requests = 0;
+        class XMLHttpRequest { constructor() { requests++; } }
+        var pending = $script
+        Promise.resolve(pending).then(raw => console.log(JSON.stringify({res: JSON.parse(raw), requests})));
+      ''');
+      expect(actual['requests'], 0);
+      expect(actual['res']['ok'], isFalse);
+      expect(actual['res']['reason'], 'noSession');
     });
   });
 }

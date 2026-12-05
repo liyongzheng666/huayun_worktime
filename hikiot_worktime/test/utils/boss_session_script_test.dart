@@ -141,8 +141,46 @@ void main() {
     test('公共片段不含任何凭据字段', () {
       // BOSS 把 Password 明文放在每个业务请求体里（踩坑记录 3.12），
       // 脚本里一旦出现这些字面量，就意味着有人在往外搬凭据。
-      final combined = sessionBody() + BossSessionScript.callPreamble();
+      final combined =
+          sessionBody() +
+          BossSessionScript.callPreamble() +
+          BossSessionScript.asyncCallPreamble();
       expect(combined.contains('Password'), isFalse);
+    });
+
+    test('bossCallAsync 使用异步 XHR、不改写原 para 并正确解包双层响应', () {
+      final preamble = BossSessionScript.asyncCallPreamble();
+      final actual = runJavaScript('''
+        $preamble
+        var fixturePara = {UserID:'u1', LoginID:'l1', Password:'secret', ServiceUri:'Old'};
+        var original = JSON.stringify(fixturePara);
+        var violations = [];
+        class XMLHttpRequest {
+          constructor() { this.headers = {}; }
+          open(method, url, async) {
+            if (method !== 'POST' || url !== ${jsonEncode(BossSessionScript.dataServicePath)} || async !== true) {
+              violations.push('transport');
+            }
+          }
+          setRequestHeader(k, v) { this.headers[k] = v; }
+          send(raw) {
+            var p = JSON.parse(raw), outer = p.para, inner = JSON.parse(p.content).para;
+            if (outer.ServiceUri !== 'Test.Service') violations.push('outer-service');
+            if (Object.hasOwn(inner, 'ServiceUri')) violations.push('inner-service');
+            if (inner.SelectDate !== '2026-12-05') violations.push('field');
+            if (JSON.stringify(fixturePara) !== original) violations.push('mutated');
+            this.status = 200;
+            this.responseText = JSON.stringify({d: JSON.stringify({d: 'WORKLOG_ASYNC_1'})});
+            setTimeout(() => this.onload(), 0);
+          }
+        }
+        bossCallAsync(fixturePara, 'Test.Service', {SelectDate:'2026-12-05'}, 5000).then(res => {
+          console.log(JSON.stringify({res, violations}));
+        });
+      ''');
+      expect(actual['violations'], isEmpty);
+      expect(actual['res']['ok'], isTrue);
+      expect(actual['res']['data'], 'WORKLOG_ASYNC_1');
     });
 
     test('所有业务脚本都不含凭据字段', () {

@@ -337,4 +337,100 @@ void main() {
       expect(script.contains('var YEAR = 2026, MONTH = 2;'), isTrue);
     });
   });
+
+  group('批量日期并发查询脚本', () {
+    test('至多 3 并发异步查询指定日期，明确保留已确认的 0 工时且不泄露凭据', () {
+      final script = WorkLogBossHours.buildFetchDatesScript(
+        dates: const [
+          '2026-12-01',
+          '2026-12-02',
+          '2026-12-03',
+          '2026-12-04',
+          '2026-12-05',
+        ],
+        expectedUserId: 'u1',
+        captureStoreName: '__store',
+      );
+      expect(script.contains('Password'), isFalse);
+      final actual = runJavaScript('''
+        var fixturePara = {UserID:'u1', LoginID:'l1', Password:'secret-pw'};
+        var window = {frames:[], HoteamUI:{Security:{LoginPara:fixturePara}}, __store:[{body:JSON.stringify({para:fixturePara})}]};
+        var active = 0, peak = 0, synchronous = 0, requests = 0;
+        class XMLHttpRequest {
+          open(m, u, async) { this.async = async; }
+          setRequestHeader() {}
+          send(raw) {
+            requests++; active++; peak = Math.max(peak, active);
+            var date = JSON.parse(JSON.parse(raw).content).para.SelectDate;
+            var used = date === '2026-12-03' ? 8.5 : 0;
+            var done = () => {
+              active--; this.status = 200;
+              this.responseText = JSON.stringify({d: JSON.stringify({d:[24, used, 24 - used]})});
+              this.onload();
+            };
+            if (this.async) setTimeout(done, 2); else { synchronous++; done(); }
+          }
+        }
+        var pending = $script
+        Promise.resolve(pending).then(raw => console.log(JSON.stringify({raw, peak, synchronous, requests})));
+      ''');
+      expect(actual['synchronous'], 0);
+      expect(actual['requests'], 5);
+      expect(actual['peak'], inInclusiveRange(2, 3));
+      final raw = actual['raw'] as String;
+      expect(raw, isNot(contains('secret-pw')));
+      final parsed = WorkLogBossHours.parseDatesResult(raw);
+      expect(parsed.ok, isTrue);
+      expect(parsed.failed, isEmpty);
+      expect(parsed.hours, {
+        '2026-12-01': 0.0,
+        '2026-12-02': 0.0,
+        '2026-12-03': 8.5,
+        '2026-12-04': 0.0,
+        '2026-12-05': 0.0,
+      });
+    });
+
+    test('stopOnFailure=false 时部分失败仍返回其余日期核验结果；expectedUserId 不匹配零请求', () {
+      final script = WorkLogBossHours.buildFetchDatesScript(
+        dates: const ['2026-12-01', '2026-12-02', '2026-12-03'],
+        expectedUserId: 'u1',
+        captureStoreName: '__store',
+        stopOnFailure: false,
+      );
+      final actual = runJavaScript('''
+        var window = {frames:[], HoteamUI:{Security:{LoginPara:{UserID:'u1',LoginID:'l1'}}}, __store:[{body:JSON.stringify({para:{UserID:'u1',LoginID:'l1'}})}]};
+        class XMLHttpRequest {
+          open() {} setRequestHeader() {}
+          send(raw) {
+            var date = JSON.parse(JSON.parse(raw).content).para.SelectDate;
+            this.status = date === '2026-12-02' ? 500 : 200;
+            this.responseText = JSON.stringify({d: JSON.stringify({d:[24, 8, 16]})});
+            setTimeout(() => this.onload(), 0);
+          }
+        }
+        var pending = $script
+        Promise.resolve(pending).then(console.log);
+      ''');
+      final parsed = WorkLogBossHours.parseDatesResult(jsonEncode(actual));
+      expect(parsed.ok, isFalse);
+      expect(parsed.failed, ['2026-12-02']);
+      expect(parsed.hours, {'2026-12-01': 8.0, '2026-12-03': 8.0});
+
+      final wrongUser = WorkLogBossHours.buildFetchDatesScript(
+        dates: const ['2026-12-01'],
+        expectedUserId: 'u-expected',
+        captureStoreName: '__store',
+      );
+      final blocked = runJavaScript('''
+        var window = {frames:[], HoteamUI:{Security:{LoginPara:{UserID:'u-other',LoginID:'l1'}}}, __store:[{body:JSON.stringify({para:{UserID:'u-other',LoginID:'l1'}})}]};
+        var requests = 0;
+        class XMLHttpRequest { constructor() { requests++; } }
+        var pending = $wrongUser
+        Promise.resolve(pending).then(raw => console.log(JSON.stringify({raw: JSON.parse(raw), requests})));
+      ''');
+      expect(blocked['requests'], 0);
+      expect(blocked['raw']['reason'], 'noSession');
+    });
+  });
 }

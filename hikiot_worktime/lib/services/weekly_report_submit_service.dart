@@ -21,6 +21,17 @@ class WeeklyReportSubmitOutcome {
     message: message,
   );
 
+  /// 构造已有单日结果的周报汇总（如前置并发防重命中已有日报时返回）。
+  factory WeeklyReportSubmitOutcome.fromResults({
+    required Map<String, WorkLogSubmitResult> attempted,
+    required Iterable<String> unattemptedDates,
+    String? message,
+  }) => WeeklyReportSubmitOutcome._(
+    attempted: Map.unmodifiable(attempted),
+    unattemptedDates: List.unmodifiable(unattemptedDates),
+    message: message,
+  );
+
   final Map<String, WorkLogSubmitResult> attempted;
   final List<String> unattemptedDates;
   final String? message;

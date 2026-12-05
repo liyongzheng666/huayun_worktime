@@ -224,6 +224,68 @@ class BossSessionScript {
     ''';
   }
 
+  /// 异步业务请求发送函数 `bossCallAsync(para, serviceUri, innerFields, timeoutMs)`。
+  ///
+  /// 与 [callPreamble] 报文格式和解包逻辑一致，但采用异步 XHR 避免阻塞网页线程，
+  /// 供周报批量提交和并发日期工时核验使用；必须通过 `callAsyncJavaScript` 等待。
+  static String asyncCallPreamble() {
+    return '''
+      function bossCallAsync(para, serviceUri, innerFields, timeoutMs) {
+        return new Promise(function(resolve) {
+          var outer = {};
+          for (var k in para) {
+            if (para.hasOwnProperty(k)) outer[k] = para[k];
+          }
+          outer.ServiceUri = serviceUri;
+
+          var inner = {};
+          for (var k2 in para) {
+            if (para.hasOwnProperty(k2)) inner[k2] = para[k2];
+          }
+          delete inner.ServiceUri;
+          for (var k3 in innerFields) {
+            if (innerFields.hasOwnProperty(k3)) inner[k3] = innerFields[k3];
+          }
+
+          var xhr = new XMLHttpRequest();
+          xhr.open('POST', ${_quote(dataServicePath)}, true);
+          xhr.timeout = timeoutMs > 0 ? timeoutMs : 10000;
+          xhr.setRequestHeader('Content-Type', 'application/json');
+          xhr.setRequestHeader('X-Requested-With', 'XMLHttpRequest');
+          xhr.onerror = function() { resolve({ ok: false, reason: 'network' }); };
+          xhr.ontimeout = function() { resolve({ ok: false, reason: 'timeout' }); };
+          xhr.onabort = function() { resolve({ ok: false, reason: 'abort' }); };
+          xhr.onload = function() {
+            if (xhr.status !== 200) {
+              resolve({
+                ok: false,
+                reason: 'http',
+                status: xhr.status,
+                message: (xhr.responseText || '').substring(0, 300)
+              });
+              return;
+            }
+            var text = xhr.responseText || '';
+            var data = null;
+            try {
+              var lvl1 = JSON.parse(text).d;
+              data = (typeof lvl1 === 'string') ? JSON.parse(lvl1).d : lvl1;
+            } catch (e) {}
+            resolve({ ok: true, data: data, text: text });
+          };
+          try {
+            xhr.send(JSON.stringify({
+              para: outer,
+              content: JSON.stringify({ para: inner })
+            }));
+          } catch (e) {
+            resolve({ ok: false, reason: 'network', message: String(e) });
+          }
+        });
+      }
+    ''';
+  }
+
   /// 网格响应的解包工具。
   ///
   /// BOSS 的列表类响应统一是「多层转义的 JSON 里包一个 Rows 网格」，

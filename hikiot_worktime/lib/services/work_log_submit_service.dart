@@ -207,6 +207,35 @@ class WorkLogSubmitService {
     return constantsUsableFor(await store.loadBossConstants(), csvProjectName);
   }
 
+  /// 读取已完整落盘的本地提交配置（项目和审核人均齐全），命中时可跳过确认前无头 WebView。
+  static Future<Map<String, String>?> loadCompleteLocalConstants(
+    String csvProjectName, {
+    StorageService? storage,
+  }) async {
+    final store = storage ?? StorageService();
+    Map<String, String>? candidate;
+    final bound = await store.loadBossBinding(csvProjectName);
+    if (bound != null && trustworthy(bound)) {
+      candidate = bound;
+    } else {
+      final saved = await store.loadBossConstants();
+      if (constantsUsableFor(saved, csvProjectName) && trustworthy(saved)) {
+        candidate = saved;
+      }
+    }
+    if (candidate == null) return null;
+    if ((candidate['projectId'] ?? '').isEmpty ||
+        (candidate['auditor'] ?? '').isEmpty) {
+      return null;
+    }
+    if (candidate[manualKey] == 'true') return candidate;
+    if ((candidate['projectName'] ?? '').isEmpty ||
+        (candidate['auditorName'] ?? '').isEmpty) {
+      return null;
+    }
+    return candidate;
+  }
+
   /// 取提交所需的业务标识。
   ///
   /// 顺序刻意是「**先爬全量项目清单，再谈其他**」：
@@ -632,6 +661,30 @@ class WorkLogSubmitService {
     return WorkLogBossHours.parseSingleDay(raw);
   });
 
+  /// 并发查询指定日期列表的 BOSS 已填报工时（至多 3 并发异步 XHR）。
+  Future<BossDatesQueryResult> queryExistingHoursBatch(
+    List<String> dates, {
+    String? expectedUserId,
+    bool stopOnFailure = true,
+    bool stopOnNonZero = false,
+  }) => PerfFrameProbe.measure('boss.batch_used_hours', () async {
+    if (!BossSessionRunner.isActionActive(_controller)) {
+      return const BossDatesQueryResult(ok: false, reason: 'inactive');
+    }
+    final raw = await WorkLogBossHours.fetchDates(
+      controller: _controller,
+      dates: dates,
+      expectedUserId: expectedUserId,
+      captureStoreName: _store,
+      stopOnFailure: stopOnFailure,
+      stopOnNonZero: stopOnNonZero,
+    );
+    if (!BossSessionRunner.isActionActive(_controller)) {
+      return const BossDatesQueryResult(ok: false, reason: 'inactive');
+    }
+    return WorkLogBossHours.parseDatesResult(raw);
+  });
+
   /// 提交前已查到的服务端合计也要通知各页面，迟到查询不能覆盖新保存。
   Future<double?> queryAndCacheExistingHours(
     String dateStr, {
@@ -785,6 +838,55 @@ class WorkLogSubmitService {
         );
       }
       return result;
+    } on ArgumentError catch (e) {
+      return WorkLogSubmitResult(
+        status: WorkLogSubmitStatus.failed,
+        message: '${e.message}',
+      );
+    } catch (e) {
+      return WorkLogSubmitResult(
+        status: WorkLogSubmitStatus.deferred,
+        message: '提交结果无法确认：$e',
+      );
+    }
+  }
+
+  /// 周报批量提交专用的单日异步写入：不阻塞 WebView，不在循环内落盘或触发广播。
+  Future<WorkLogSubmitResult> submitBatchRowAsync({
+    required WorkLogEntry entry,
+    required String actWork,
+    required Map<String, String> constants,
+    required BossWriteIdentity identity,
+  }) async {
+    final expectedIdentity = (
+      scope: identity.scope,
+      authRevision: identity.authRevision,
+    );
+    try {
+      final workLogData = WorkLogSubmitScript.buildWorkLogData(
+        entry: entry,
+        actWork: actWork,
+        projectId: constants['projectId']!,
+        projectCode: constants['projectCode'] ?? '',
+        projectName: payloadProjectName(constants, entry.projectName),
+        auditor: constants['auditor'] ?? '',
+      );
+      if (!await _matchesIdentity(expectedIdentity)) {
+        return const WorkLogSubmitResult(
+          status: WorkLogSubmitStatus.deferred,
+          message: '账号已变化，请重新核对后填报',
+        );
+      }
+      final raw = await runAsyncScript(
+        WorkLogSubmitScript.buildAsyncSave(
+          workLogData: workLogData,
+          dateStr: entry.date,
+          expectedUserId: identity.userId,
+          captureStoreName: _store,
+          skipPreflight: true,
+        ),
+      );
+      return parseSubmitResult(raw);
     } on ArgumentError catch (e) {
       return WorkLogSubmitResult(
         status: WorkLogSubmitStatus.failed,
@@ -1052,6 +1154,28 @@ class WorkLogSubmitService {
       if (logResult) debugPrint('[日志提交] 脚本执行结束');
       return raw?.toString();
     } catch (e) {
+      return jsonEncode({'ok': false, 'reason': 'evalError'});
+    }
+  }
+
+  /// 通过异步 JS 桥接执行返回 Promise 的脚本，避免同步 XHR 阻塞页面线程。
+  Future<String?> runAsyncScript(
+    String script, {
+    Duration timeout = const Duration(seconds: 30),
+    bool logResult = true,
+  }) async {
+    try {
+      if (!BossSessionRunner.isActionActive(_controller)) return null;
+      final result = await _controller
+          .callAsyncJavaScript(functionBody: 'return await $script')
+          .timeout(timeout);
+      if (!BossSessionRunner.isActionActive(_controller)) return null;
+      if (logResult) debugPrint('[日志提交] 异步脚本执行结束');
+      if (result == null || result.error != null || result.value is! String) {
+        return jsonEncode({'ok': false, 'reason': 'evalError'});
+      }
+      return result.value as String;
+    } catch (_) {
       return jsonEncode({'ok': false, 'reason': 'evalError'});
     }
   }
