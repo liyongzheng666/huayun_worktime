@@ -330,6 +330,10 @@ class WorkLogScreenState extends State<WorkLogScreen> {
           !DateHelper.isSameDay(date, _selectedDate)) {
         return;
       }
+      final hoursChanged =
+          freshHours.hours != local.draft.hours.hours ||
+          freshHours.checkIn != local.draft.hours.checkIn ||
+          freshHours.checkOut != local.draft.hours.checkOut;
       setState(() {
         _draft = WorkLogDraft(
           date: local.draft.date,
@@ -337,6 +341,9 @@ class WorkLogScreenState extends State<WorkLogScreen> {
           hours: freshHours,
         );
       });
+      if (!_repository.hasCustomWorkHoursLoader && hoursChanged) {
+        _weekStripKey.currentState?.refresh();
+      }
     } catch (_) {
       if (!mounted || seq != _loadSeq) return;
       setState(() {

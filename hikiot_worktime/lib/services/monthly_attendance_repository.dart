@@ -259,6 +259,7 @@ class MonthlyAttendanceRepository {
   }) async {
     final monthData = _copyMonth(currentData);
     final today = now ?? DateTime.now();
+    final todayStr = DateFormat('yyyy-MM-dd').format(today);
     var updatedCount = 0;
     final firstDayOfMonth = DateTime(
       selectedMonth.year,
@@ -313,13 +314,23 @@ class MonthlyAttendanceRepository {
           localRow['checkOutPhotoUrl'] != apiData.checkOutPhotoUrl;
       localRow['checkInPhotoUrl'] = apiData.checkInPhotoUrl;
       localRow['checkOutPhotoUrl'] = apiData.checkOutPhotoUrl;
-      // 历史休息/请假日的明确空打卡也是有效的稳定边界；未知不能当作0。
-      // 当天空白继续检查前一天，以免凌晨或休息日漏掉最近工作日的补卡。
-      if (localConfirmed &&
-          (localData.hasValidData ||
-              !DateHelper.isSameDay(targetDate, today)) &&
+      // 历史休息/请假日的明确空打卡也是有效的稳定边界；未知或仅在当天盘中读过的快照不能当作历史终态。
+      // 同时若更早日期仍存在未终态缺口（例如周日切页先同步了周日，但周六仍未同步），必须继续回查补齐。
+      final canStopAtCurrentRow = DateHelper.isSameDay(targetDate, today)
+          ? (localConfirmed && localData.hasValidData)
+          : SmartDayTypeHelper.isFinalizedHistoryRow(
+              localRow,
+              dateStr: dateStr,
+              todayStr: todayStr,
+            );
+      if (canStopAtCurrentRow &&
           sameAttendance &&
-          !needsTypeCorrection) {
+          !needsTypeCorrection &&
+          !_hasUnfinalizedEarlierDay(
+            monthData,
+            beforeDateStr: dateStr,
+            todayStr: todayStr,
+          )) {
         // 只更新照片时仍在同一个稳定边界停止，不能因此向前重查整月。
         if (photosChanged) updatedCount++;
         break;
@@ -333,8 +344,11 @@ class MonthlyAttendanceRepository {
       localRow['isEarlyLeave'] = apiData.isEarlyLeave;
       localRow['hasCrossDayPunch'] = apiData.hasCrossDayPunch;
       localRow['crossDayPunchTime'] = apiData.crossDayPunchTime;
-      localRow[SmartDayTypeHelper.dataSourceStatusKey] =
-          SmartDayTypeHelper.dataSourceStatusApiConfirmed;
+      SmartDayTypeHelper.applyDateConfirmationStatus(
+        localRow,
+        dateStr: dateStr,
+        todayStr: todayStr,
+      );
       if (needsTypeCorrection) {
         localRow['type'] = typeCorrection;
       }
@@ -436,8 +450,11 @@ class MonthlyAttendanceRepository {
     row['checkOutPhotoUrl'] = attendance.checkOutPhotoUrl;
     row['hasCrossDayPunch'] = attendance.hasCrossDayPunch;
     row['crossDayPunchTime'] = attendance.crossDayPunchTime;
-    row[SmartDayTypeHelper.dataSourceStatusKey] =
-        SmartDayTypeHelper.dataSourceStatusApiConfirmed;
+    SmartDayTypeHelper.applyDateConfirmationStatus(
+      row,
+      dateStr: dateStr,
+      todayStr: DateHelper.formatDate(DateHelper.getWorkDate()),
+    );
 
     final newType = _resolveTypeAfterApi(
       currentType: row['type'] as String?,
@@ -508,6 +525,9 @@ class MonthlyAttendanceRepository {
         ? attendanceData['crossDayPunchTime'] as String?
         : row['crossDayPunchTime'] as String?;
 
+    final todayStr = DateHelper.formatDate(DateHelper.getWorkDate());
+    final expectIntraday = dateStr == todayStr;
+    final expectConfirmed = dateStr.compareTo(todayStr) <= 0;
     final unchanged =
         (row['hours'] as num?)?.toDouble() == hours &&
         row['checkIn'] == checkIn &&
@@ -517,7 +537,10 @@ class MonthlyAttendanceRepository {
         (row['hasCrossDayPunch'] == true) == hasCrossDayPunch &&
         row['crossDayPunchTime'] == crossDayPunchTime &&
         row[SmartDayTypeHelper.dataSourceStatusKey] ==
-            SmartDayTypeHelper.dataSourceStatusApiConfirmed;
+            (expectConfirmed
+                ? SmartDayTypeHelper.dataSourceStatusApiConfirmed
+                : SmartDayTypeHelper.dataSourceStatusUnknown) &&
+        (row[SmartDayTypeHelper.intradayOnlyKey] == true) == expectIntraday;
     if (unchanged) {
       return MonthlyAttendanceUpdateResult(
         monthlyData: monthData,
@@ -534,8 +557,11 @@ class MonthlyAttendanceRepository {
     row['checkOutPhotoUrl'] = checkOutPhotoUrl;
     row['hasCrossDayPunch'] = hasCrossDayPunch;
     row['crossDayPunchTime'] = crossDayPunchTime;
-    row[SmartDayTypeHelper.dataSourceStatusKey] =
-        SmartDayTypeHelper.dataSourceStatusApiConfirmed;
+    SmartDayTypeHelper.applyDateConfirmationStatus(
+      row,
+      dateStr: dateStr,
+      todayStr: todayStr,
+    );
 
     final holidayPlan = await _loadHolidayPlan(selectedMonth);
     final isRestDay =
@@ -712,6 +738,24 @@ class MonthlyAttendanceRepository {
     return data.map(
       (date, row) => MapEntry(date, Map<String, dynamic>.from(row)),
     );
+  }
+
+  bool _hasUnfinalizedEarlierDay(
+    Map<String, Map<String, dynamic>> monthData, {
+    required String beforeDateStr,
+    required String todayStr,
+  }) {
+    for (final entry in monthData.entries) {
+      if (entry.key.compareTo(beforeDateStr) >= 0) continue;
+      if (!SmartDayTypeHelper.isFinalizedHistoryRow(
+        entry.value,
+        dateStr: entry.key,
+        todayStr: todayStr,
+      )) {
+        return true;
+      }
+    }
+    return false;
   }
 
   String? _resolveTypeAfterApi({

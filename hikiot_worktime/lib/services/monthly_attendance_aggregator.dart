@@ -1,5 +1,6 @@
 import '../core/error/exceptions.dart';
 import '../utils/attendance_parser.dart';
+import '../utils/date_helper.dart';
 import '../utils/smart_day_type_helper.dart';
 import '../utils/decimal_hours.dart';
 
@@ -11,15 +12,20 @@ class MonthlyAttendanceAggregator {
   final String personNo;
   final int maxConcurrent;
   final MonthlyDailyLoader loadDailyAttendance;
+  final DateTime? currentWorkDate;
 
   MonthlyAttendanceAggregator({
     required this.month,
     required this.personNo,
     required this.loadDailyAttendance,
     this.maxConcurrent = 6,
+    this.currentWorkDate,
   });
 
   Future<Map<String, dynamic>> aggregate() async {
+    final todayStr = DateHelper.formatDate(
+      currentWorkDate ?? DateHelper.getWorkDate(),
+    );
     final dates = _datesInMonth(month);
     final dailyRecords = <Map<String, dynamic>>[];
     final failedDates = <String>[];
@@ -39,7 +45,7 @@ class MonthlyAttendanceAggregator {
             continue;
           }
 
-          final record = _toDailyRecord(date, dailyData);
+          final record = _toDailyRecord(date, dailyData, todayStr: todayStr);
           if (record != null) {
             dailyRecords.add(record);
           } else {
@@ -94,13 +100,14 @@ class MonthlyAttendanceAggregator {
 
   static Map<String, dynamic>? _toDailyRecord(
     String date,
-    Map<String, dynamic> dailyData,
-  ) {
+    Map<String, dynamic> dailyData, {
+    required String todayStr,
+  }) {
     final dailyDetail = dailyData['dailyDetail'] as Map<String, dynamic>?;
     if (dailyDetail == null) return null;
 
     final attendance = AttendanceParser.parse(dailyDetail);
-    return {
+    final record = <String, dynamic>{
       'date': date,
       'checkIn': attendance.checkIn,
       'checkOut': attendance.checkOut,
@@ -113,9 +120,13 @@ class MonthlyAttendanceAggregator {
       'hasCrossDayPunch': attendance.hasCrossDayPunch,
       'crossDayPunchTime': attendance.crossDayPunchTime,
       'personName': dailyData['personName'] as String?,
-      SmartDayTypeHelper.dataSourceStatusKey:
-          SmartDayTypeHelper.dataSourceStatusApiConfirmed,
     };
+    SmartDayTypeHelper.applyDateConfirmationStatus(
+      record,
+      dateStr: date,
+      todayStr: todayStr,
+    );
+    return record;
   }
 
   static List<String> _datesInMonth(String month) {

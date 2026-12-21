@@ -75,8 +75,8 @@ class ReminderSettings {
 
 /// Local storage facade for SharedPreferences.
 class StorageService {
-  /// 版本2使用整数分钟和十进制边界转换；旧派生缓存必须全月重新获取。
-  static const monthlyHoursCalculationVersion = 2;
+  /// 版本3修复非排班休息日 restClockTime 打卡解析并消除未来日期提前标为 apiConfirmed 的缓存污染；旧缓存惰性全月重算。
+  static const monthlyHoursCalculationVersion = 3;
   static const String _legacyDisclaimerAccepted = 'disclaimer_shown';
   static const String _legacyCurrentTeamNo = 'current_team_no';
   static const String _legacyCurrentTeamName = 'current_team_name';

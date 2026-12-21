@@ -142,18 +142,41 @@ class AttendanceParser {
           clockOutPhoto = remoteClockOffInfo?['photo'] as String?;
         }
       }
-    } else if (restClockTime != null && restClockTime.isNotEmpty) {
-      // 回退：从 restClockTime 取（旧 API 兼容）
-      final punches = restClockTime.whereType<Map<String, dynamic>>().toList();
-      for (final punch in punches) {
-        punchTimes.add(punch['clockTime'] as String?);
+    }
+
+    // [AI-ANCHOR: REST_DAY_CLOCK_FALLBACK]
+    // 非排班休息日（如普通周六加班，shiftId == -1）海康 V2 仍可能返回 1 条无打卡时刻的占位 shiftDetails；
+    // 只要 shiftDetails 未提取到任何有效打卡时刻，就继续从休息日打卡列表 restClockTime 提取首尾打卡。
+    if (clockIn == null &&
+        clockOut == null &&
+        restClockTime != null &&
+        restClockTime.isNotEmpty) {
+      final validRestPunches = <({String time, String? photo})>[];
+      for (final item in restClockTime) {
+        String? rawTime;
+        String? photo;
+        if (item is Map) {
+          rawTime = (item['clockTime'] ?? item['time']) as String?;
+          final remoteInfo = item['remoteClockInfo'];
+          photo =
+              (item['photo'] as String?) ??
+              (remoteInfo is Map ? remoteInfo['photo'] as String? : null);
+        } else if (item is String) {
+          rawTime = item;
+        }
+        if (WorkTimeCalculator.parseTimeToMinutes(rawTime) != null) {
+          validRestPunches.add((time: rawTime!, photo: photo));
+          punchTimes.add(rawTime);
+        }
       }
 
-      final first = punches.first;
-      clockIn = first['clockTime'] as String?;
-      if (punches.length >= 2) {
-        final last = punches.last;
-        clockOut = last['clockTime'] as String?;
+      if (validRestPunches.isNotEmpty) {
+        clockIn = validRestPunches.first.time;
+        clockInPhoto = validRestPunches.first.photo;
+        if (validRestPunches.length >= 2) {
+          clockOut = validRestPunches.last.time;
+          clockOutPhoto = validRestPunches.last.photo;
+        }
       }
     }
 

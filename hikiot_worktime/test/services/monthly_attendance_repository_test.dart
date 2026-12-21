@@ -635,5 +635,112 @@ void main() {
         expect(result.stackTrace, isNotNull);
       },
     );
+
+    test(
+      '周一智能更新不会因周中预拉的未来空缓存或周日盘中快照而漏查周六休息日加班',
+      () async {
+        final storage = StorageService();
+        final requestedDates = <String>[];
+
+        final repository = MonthlyAttendanceRepository(
+          storage: storage,
+          loadMonthlyAttendance: (_, _) async => {
+            'personName': '测试用户',
+            'dailyRecords': [
+              for (var day = 1; day <= 31; day++)
+                {
+                  'date': '2026-12-${day.toString().padLeft(2, '0')}',
+                  'hours': day <= 18 && DateTime(2026, 12, day).weekday <= 5
+                      ? 8.0
+                      : 0.0,
+                  'checkIn': day <= 18 && DateTime(2026, 12, day).weekday <= 5
+                      ? '09:00'
+                      : null,
+                  'checkOut': day <= 18 && DateTime(2026, 12, day).weekday <= 5
+                      ? '18:00'
+                      : null,
+                  'isRestDay': DateTime(2026, 12, day).weekday > 5,
+                  // 周五(12-18)全量拉月时，12-19(周六)、12-20(周日)尚在未来，保持 unknown
+                  'dataSourceStatus': day <= 18 ? 'apiConfirmed' : 'unknown',
+                  if (day == 18) 'intradayOnly': true,
+                },
+            ],
+          },
+          loadDailyAttendance: (date, _) async {
+            requestedDates.add(date);
+            if (date == '2026-12-19') {
+              // 非排班周六休息日：shiftDetails 含 1 条空占位，真实打卡在 restClockTime
+              return {
+                'dailyDetail': {
+                  'shiftId': -1,
+                  'shiftName': '休息',
+                  'shiftDetails': [
+                    {'order': 1},
+                  ],
+                  'restClockTime': [
+                    {'clockTime': '09:00'},
+                    {'clockTime': '18:30'},
+                  ],
+                },
+              };
+            }
+            if (date == '2026-12-18' || date == '2026-12-17') {
+              return {
+                'dailyDetail': {
+                  'shiftId': 1,
+                  'shiftName': '工作日',
+                  'shiftDetails': [
+                    {'clockInTime': '09:00', 'clockOffTime': '18:00'},
+                  ],
+                },
+              };
+            }
+            return {
+              'dailyDetail': {
+                'shiftId': -1,
+                'shiftName': '休息',
+                'shiftDetails': [
+                  {'order': 1},
+                ],
+              },
+            };
+          },
+        );
+
+        // 1. 模拟周五首次加载整月（未来日期 12-19、12-20 不会被锁成 apiConfirmed）
+        final fridayLoad = await repository.loadMonth(
+          teamNo: 'team-1',
+          personNo: 'person-1',
+          selectedMonth: DateTime(2026, 12),
+          forceRefresh: true,
+        );
+        var current = fridayLoad.monthlyData;
+
+        // 2. 即使周日(12-20)在后台切页同步过一次当日空快照（intradayOnly=true），也不能在周一阻断回查周六
+        current['2026-12-20']!['dataSourceStatus'] = 'apiConfirmed';
+        current['2026-12-20']!['intradayOnly'] = true;
+
+        // 3. 周一(12-21)启动触发智能更新：必须穿透周日，查到周六(12-19)并正确识别为 8.5h 加班日，再在已终态的 12-17 停止
+        final mondayUpdate = await repository.smartQuickUpdate(
+          teamNo: 'team-1',
+          personNo: 'person-1',
+          selectedMonth: DateTime(2026, 12),
+          currentData: current,
+          now: DateTime(2026, 12, 21, 9, 15),
+        );
+
+        expect(
+          requestedDates,
+          ['2026-12-21', '2026-12-20', '2026-12-19', '2026-12-18', '2026-12-17'],
+        );
+        final sat = mondayUpdate.monthlyData['2026-12-19']!;
+        expect(sat['hours'], 8.5);
+        expect(sat['checkIn'], '09:00');
+        expect(sat['checkOut'], '18:30');
+        expect(sat['type'], AppConstants.typeOvertime);
+        expect(sat['dataSourceStatus'], 'apiConfirmed');
+        expect(sat.containsKey('intradayOnly'), isFalse);
+      },
+    );
   });
 }

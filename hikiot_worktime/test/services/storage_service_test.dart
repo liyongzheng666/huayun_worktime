@@ -19,7 +19,7 @@ void main() {
     await storage.saveMonthlyHoursCalculationVersion('team-1', '2026-06');
     expect(
       await storage.loadMonthlyHoursCalculationVersion('team-1', '2026-06'),
-      2,
+      StorageService.monthlyHoursCalculationVersion,
     );
     expect(
       await storage.loadMonthlyHoursCalculationVersion('team-2', '2026-06'),

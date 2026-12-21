@@ -2,6 +2,7 @@ import 'package:intl/intl.dart';
 
 import '../core/constants/constants.dart';
 import '../utils/calendar_mark_merge.dart';
+import '../utils/date_helper.dart';
 import '../utils/holiday_utils.dart';
 import '../utils/smart_day_type_helper.dart';
 
@@ -25,7 +26,11 @@ class MonthlyAttendanceMergeService {
     required Map<String, String> holidayPlan,
     required Map<String, dynamic> monthlyStats,
     required Map<String, Map<String, dynamic>> savedMarks,
+    DateTime? currentWorkDate,
   }) {
+    final todayStr = DateHelper.formatDate(
+      currentWorkDate ?? DateHelper.getWorkDate(),
+    );
     final mutableHolidayPlan = Map<String, String>.from(holidayPlan);
     final dataMap = _buildDefaultMonthData(selectedMonth, mutableHolidayPlan);
     final dailyRecords = monthlyStats['dailyRecords'] as List<dynamic>? ?? [];
@@ -52,7 +57,7 @@ class MonthlyAttendanceMergeService {
         holidayPlanChanged = true;
       }
 
-      dataMap[date] = {
+      final mergedRow = <String, dynamic>{
         ...dataMap[date]!,
         'hours': hours,
         'apiHours': hours,
@@ -67,10 +72,27 @@ class MonthlyAttendanceMergeService {
         'isEarlyLeave': record['isEarlyLeave'] ?? false,
         'hasCrossDayPunch': record['hasCrossDayPunch'] == true,
         'crossDayPunchTime': record['crossDayPunchTime'],
-        SmartDayTypeHelper.dataSourceStatusKey:
-            record[SmartDayTypeHelper.dataSourceStatusKey] ??
-            SmartDayTypeHelper.dataSourceStatusApiConfirmed,
       };
+      if (date.compareTo(todayStr) > 0 ||
+          record[SmartDayTypeHelper.dataSourceStatusKey] ==
+              SmartDayTypeHelper.dataSourceStatusUnknown) {
+        mergedRow[SmartDayTypeHelper.dataSourceStatusKey] =
+            SmartDayTypeHelper.dataSourceStatusUnknown;
+        mergedRow.remove(SmartDayTypeHelper.intradayOnlyKey);
+      } else {
+        mergedRow[SmartDayTypeHelper.dataSourceStatusKey] =
+            record[SmartDayTypeHelper.dataSourceStatusKey] ??
+            SmartDayTypeHelper.dataSourceStatusApiConfirmed;
+        final intraday = record.containsKey(SmartDayTypeHelper.intradayOnlyKey)
+            ? record[SmartDayTypeHelper.intradayOnlyKey] == true
+            : date == todayStr;
+        if (intraday) {
+          mergedRow[SmartDayTypeHelper.intradayOnlyKey] = true;
+        } else {
+          mergedRow.remove(SmartDayTypeHelper.intradayOnlyKey);
+        }
+      }
+      dataMap[date] = mergedRow;
 
       final checkIn = record['checkIn'] as String?;
       final newType = SmartDayTypeHelper.inferDayType(

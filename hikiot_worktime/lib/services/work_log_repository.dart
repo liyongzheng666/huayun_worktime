@@ -120,10 +120,15 @@ class WorkLogRepository {
        _hasCustomWorkHoursLoader = loadWorkHours != null,
        _loadWorkHours =
            loadWorkHours ??
-           ((date) => _loadWorkHoursFromRepo(
-             dailyRepository ?? DailyAttendanceRepository(storage: storage),
-             date,
-           ));
+           ((date) {
+             final effectiveStorage = storage ?? StorageService();
+             return _loadWorkHoursFromRepo(
+               dailyRepository ??
+                   DailyAttendanceRepository(storage: effectiveStorage),
+               effectiveStorage,
+               date,
+             );
+           });
 
   final StorageService _storage;
   final bool _hasCustomWorkHoursLoader;
@@ -202,10 +207,11 @@ class WorkLogRepository {
           );
         }
         final today = DateHelper.getWorkDate();
-        final normalizedDate = DateTime(date.year, date.month, date.day);
-        final normalizedToday = DateTime(today.year, today.month, today.day);
-        isConfirmedHistory =
-            confirmed && normalizedDate.isBefore(normalizedToday);
+        isConfirmedHistory = SmartDayTypeHelper.isFinalizedHistoryRow(
+          row,
+          dateStr: dateStr,
+          todayStr: DateHelper.formatDate(today),
+        );
       }
     }
 
@@ -333,8 +339,10 @@ class WorkLogRepository {
   Future<void> clear() => _storage.clearWorkLogEntries();
 
   /// 默认工时来源：复用注入的每日考勤仓储，共享连接池与在途请求合并。
+  /// 当历史日期从远程补拉到有效考勤后，同步回写既有月度缓存，保证顶部周条与周报配平口径一致。
   static Future<WorkLogHours> _loadWorkHoursFromRepo(
     DailyAttendanceRepository dailyRepository,
+    StorageService storage,
     DateTime date,
   ) async {
     try {
@@ -343,10 +351,56 @@ class WorkLogRepository {
         return const WorkLogHours();
       }
 
-      return workHoursFrom(
+      final mapped = workHoursFrom(
         dayData: result.dayData,
         attendanceData: result.attendanceData,
       );
+
+      final teamNo = result.teamNo;
+      final attendanceData = result.attendanceData;
+      final dateStr = DateHelper.formatDate(date);
+      final todayStr = DateHelper.formatDate(DateHelper.getWorkDate());
+      if (teamNo != null &&
+          attendanceData != null &&
+          dateStr.compareTo(todayStr) < 0) {
+        final monthKey = DateHelper.formatMonth(date);
+        final monthlyData = await storage.loadMonthlyData(teamNo, monthKey);
+        final row = monthlyData?[dateStr];
+        final hasRealPunch =
+            (mapped.checkIn != null &&
+                mapped.checkIn!.isNotEmpty &&
+                mapped.checkIn != '-') ||
+            (mapped.hours != null && mapped.hours! > 0);
+        if (monthlyData != null &&
+            row != null &&
+            row['isManual'] != true &&
+            (hasRealPunch ||
+                !SmartDayTypeHelper.isFinalizedHistoryRow(
+                  row,
+                  dateStr: dateStr,
+                  todayStr: todayStr,
+                ))) {
+          final updatedMonth = monthlyData.map(
+            (k, v) => MapEntry(k, Map<String, dynamic>.from(v)),
+          );
+          final targetRow = updatedMonth[dateStr]!;
+          targetRow['hours'] = mapped.hours ?? 0.0;
+          targetRow['apiHours'] = mapped.hours ?? 0.0;
+          targetRow['checkIn'] = mapped.checkIn;
+          targetRow['checkOut'] = mapped.checkOut;
+          if (result.dayData['type'] is String) {
+            targetRow['type'] = result.dayData['type'];
+          }
+          SmartDayTypeHelper.applyDateConfirmationStatus(
+            targetRow,
+            dateStr: dateStr,
+            todayStr: todayStr,
+          );
+          await storage.saveMonthlyData(teamNo, monthKey, updatedMonth);
+        }
+      }
+
+      return mapped;
     } catch (e) {
       // 取不到工时不应阻断日志填报，页面会显示为「未获取到」。
       return const WorkLogHours();

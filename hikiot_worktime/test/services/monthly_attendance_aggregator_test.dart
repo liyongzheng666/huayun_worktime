@@ -98,6 +98,39 @@ void main() {
       expect(records.first['hasCrossDayPunch'], isTrue);
       expect(records.first['crossDayPunchTime'], '00:30');
     });
+
+    test('keeps future dates unknown and marks current work date intradayOnly', () async {
+      final aggregator = MonthlyAttendanceAggregator(
+        month: '2026-12',
+        personNo: 'person-1',
+        currentWorkDate: DateTime(2026, 12, 18),
+        loadDailyAttendance: (date, _) async => {
+          'personName': '测试用户',
+          'dailyDetail': {
+            'shiftId': -1,
+            'shiftName': '休息',
+            'shiftDetails': [
+              {'order': 1},
+            ],
+          },
+        },
+      );
+
+      final result = await aggregator.aggregate();
+      final byDate = {
+        for (final r in (result['dailyRecords'] as List).cast<Map<String, dynamic>>())
+          r['date'] as String: r,
+      };
+
+      expect(byDate['2026-12-17']?['dataSourceStatus'], 'apiConfirmed');
+      expect(byDate['2026-12-17']?.containsKey('intradayOnly'), isFalse);
+
+      expect(byDate['2026-12-18']?['dataSourceStatus'], 'apiConfirmed');
+      expect(byDate['2026-12-18']?['intradayOnly'], isTrue);
+
+      expect(byDate['2026-12-19']?['dataSourceStatus'], 'unknown');
+      expect(byDate['2026-12-20']?['dataSourceStatus'], 'unknown');
+    });
   });
 }
 

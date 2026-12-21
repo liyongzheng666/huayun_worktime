@@ -15,12 +15,50 @@ class SmartDayTypeHelper {
   static const String dataSourceStatusUnknown = 'unknown';
   static const String dataSourceStatusApiConfirmed = 'apiConfirmed';
 
+  /// 当天盘中同步的快照仅对当天有效；跨天成为历史日后需复核一次以覆盖晚间下班打卡或休息日加班。
+  static const String intradayOnlyKey = 'intradayOnly';
+
   static DayDataSourceStatus parseDataSourceStatus(Object? value) {
     if (value is DayDataSourceStatus) return value;
     if (value == dataSourceStatusApiConfirmed) {
       return DayDataSourceStatus.apiConfirmed;
     }
     return DayDataSourceStatus.unknown;
+  }
+
+  /// 按目标日期与当前工作日的先后关系写入数据确认状态：
+  /// - 未来日期（dateStr > todayStr）：尚未到来，保持 unknown，防止提前锁死周末/未来日为空打卡；
+  /// - 当天（dateStr == todayStr）：标记 apiConfirmed 并附带 intradayOnly，跨天后需做一次终态复核；
+  /// - 历史日期（dateStr < todayStr）：自然日已结束，标记为最终稳定的 apiConfirmed。
+  static void applyDateConfirmationStatus(
+    Map<String, dynamic> target, {
+    required String dateStr,
+    required String todayStr,
+  }) {
+    if (dateStr.compareTo(todayStr) > 0) {
+      target[dataSourceStatusKey] = dataSourceStatusUnknown;
+      target.remove(intradayOnlyKey);
+      return;
+    }
+    target[dataSourceStatusKey] = dataSourceStatusApiConfirmed;
+    if (dateStr == todayStr) {
+      target[intradayOnlyKey] = true;
+    } else {
+      target.remove(intradayOnlyKey);
+    }
+  }
+
+  /// 判断某历史日期缓存是否已是“自然日结束后由 API 最终确认”或“用户手工标记”的稳定终态。
+  static bool isFinalizedHistoryRow(
+    Map<String, dynamic> row, {
+    required String dateStr,
+    required String todayStr,
+  }) {
+    if (dateStr.compareTo(todayStr) >= 0) return false;
+    if (row['isManual'] == true) return true;
+    return parseDataSourceStatus(row[dataSourceStatusKey]) ==
+            DayDataSourceStatus.apiConfirmed &&
+        row[intradayOnlyKey] != true;
   }
 
   static String serializeDataSourceStatus(DayDataSourceStatus status) {
