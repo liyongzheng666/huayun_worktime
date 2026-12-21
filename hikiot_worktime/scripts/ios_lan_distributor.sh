@@ -435,7 +435,7 @@ os.replace(tmp, path)
 PY
 }
 
-# 按多候选 URL（镜像优先 + 直连兜底）下载文件
+# 按多候选 URL（镜像优先 + 直连兜底）下载文件；配置代理失败时自动回退直连
 download_with_fallback() {
     local original_url="$1"
     local out_path="$2"
@@ -443,28 +443,69 @@ download_with_fallback() {
     local http_proxy
     http_proxy="$(cfg_get http_proxy)"
 
-    local curl_proxy_args=()
+    local -a proxy_modes=("")
     if [[ -n "${http_proxy}" ]]; then
-        curl_proxy_args=(--proxy "${http_proxy}")
+        proxy_modes=("${http_proxy}" "")
     fi
 
-    local url
-    while IFS= read -r url; do
-        [[ -n "${url}" ]] || continue
-        rm -f "${out_path}.part"
-        if curl -fsSL \
-            --connect-timeout 15 \
-            --max-time "${max_time}" \
-            --retry 1 \
-            -H "User-Agent: huayun-worktime-ios-distributor" \
-            ${curl_proxy_args[@]+"${curl_proxy_args[@]}"} \
-            -o "${out_path}.part" \
-            "${url}" >/dev/null 2>&1; then
-            mv -f "${out_path}.part" "${out_path}"
-            return 0
+    local pmode url
+    for pmode in "${proxy_modes[@]}"; do
+        local curl_proxy_args=()
+        if [[ -n "${pmode}" ]]; then
+            curl_proxy_args=(--proxy "${pmode}")
         fi
-        rm -f "${out_path}.part"
-    done < <(/usr/bin/python3 "${COMMON_PY}" candidate-urls "${CONFIG_FILE}" "${original_url}")
+        while IFS= read -r url; do
+            [[ -n "${url}" ]] || continue
+            rm -f "${out_path}.part"
+            if curl -fsSL \
+                --connect-timeout 15 \
+                --max-time "${max_time}" \
+                --retry 1 \
+                -H "User-Agent: huayun-worktime-ios-distributor" \
+                ${curl_proxy_args[@]+"${curl_proxy_args[@]}"} \
+                -o "${out_path}.part" \
+                "${url}" >/dev/null 2>&1; then
+                mv -f "${out_path}.part" "${out_path}"
+                return 0
+            fi
+            rm -f "${out_path}.part"
+        done < <(/usr/bin/python3 "${COMMON_PY}" candidate-urls "${CONFIG_FILE}" "${original_url}")
+    done
+    return 1
+}
+
+# 零限流回退：通过 github.com/<repo>/releases/latest 的 302 Location 头解析最新正式版本（绕开共享 IP 的 api.github.com 60次/h 403 限流）
+resolve_latest_stable_via_web_redirect() {
+    local repo="$1"
+    local http_proxy="$2"
+    local web_url="https://github.com/${repo}/releases/latest"
+    local -a proxy_modes=("")
+    if [[ -n "${http_proxy}" ]]; then
+        proxy_modes=("${http_proxy}" "")
+    fi
+    local pmode url loc
+    for pmode in "${proxy_modes[@]}"; do
+        local curl_proxy_args=()
+        [[ -n "${pmode}" ]] && curl_proxy_args=(--proxy "${pmode}")
+        while IFS= read -r url; do
+            [[ -n "${url}" ]] || continue
+            loc="$(curl -sSI \
+                --connect-timeout 10 \
+                --max-time 20 \
+                -H "User-Agent: huayun-worktime-ios-distributor" \
+                ${curl_proxy_args[@]+"${curl_proxy_args[@]}"} \
+                "${url}" 2>/dev/null | awk 'tolower($1)=="location:" { val=$2 } END { print val }' | tr -d '\r')"
+            if [[ -n "${loc}" ]]; then
+                local parsed_json found_ok
+                parsed_json="$(/usr/bin/python3 "${COMMON_PY}" asset-from-redirect "${repo}" "${loc}")"
+                found_ok="$(/usr/bin/python3 -c 'import json,sys; print("1" if json.loads(sys.argv[1]).get("version") else "0")' "${parsed_json}")"
+                if [[ "${found_ok}" == "1" ]]; then
+                    printf '%s' "${parsed_json}"
+                    return 0
+                fi
+            fi
+        done < <(/usr/bin/python3 "${COMMON_PY}" candidate-urls "${CONFIG_FILE}" "${web_url}")
+    done
     return 1
 }
 
@@ -545,19 +586,23 @@ sync_from_github() {
         return 0
     fi
 
-    if [[ "${http_code}" != "200" ]]; then
-        update_github_cache "${now_epoch}" "__KEEP__" "__KEEP__" "GitHub API 访问失败 (HTTP ${http_code})，已降级使用本地缓存"
-        log "[GitHub 同步] 暂时无法连接 GitHub（HTTP ${http_code}），不阻塞本地已缓存版本的续签与分发。"
+    local new_etag="__KEEP__"
+    local asset_json=""
+    if [[ "${http_code}" == "200" ]]; then
+        new_etag="$(awk 'tolower($1)=="etag:" { val=$2 } END { print val }' "${tmp_hdr}" | tr -d '\r')"
+        asset_json="$(/usr/bin/python3 "${COMMON_PY}" select-release-asset "${tmp_body}" --channel "${channel}")"
         rm -f "${tmp_body}" "${tmp_hdr}"
-        return 0
+    else
+        rm -f "${tmp_body}" "${tmp_hdr}"
+        # 共享公司出口 / 代理 IP 触发 api.github.com 403 限流时，stable 渠道自动回退零限流 releases/latest 302 探测
+        if [[ "${channel}" == "stable" ]] && asset_json="$(resolve_latest_stable_via_web_redirect "${repo}" "${http_proxy}")"; then
+            log "[GitHub 同步] API 返回 HTTP ${http_code}，已自动切换零限流 releases/latest 重定向探测成功。"
+        else
+            update_github_cache "${now_epoch}" "__KEEP__" "__KEEP__" "GitHub 访问失败 (HTTP ${http_code})，已降级使用本地缓存"
+            log "[GitHub 同步] 暂时无法连接 GitHub（HTTP ${http_code}），不阻塞本地已缓存版本的续签与分发。"
+            return 0
+        fi
     fi
-
-    local new_etag
-    new_etag="$(awk 'tolower($1)=="etag:" { val=$2 } END { print val }' "${tmp_hdr}" | tr -d '\r')"
-
-    local asset_json
-    asset_json="$(/usr/bin/python3 "${COMMON_PY}" select-release-asset "${tmp_body}" --channel "${channel}")"
-    rm -f "${tmp_body}" "${tmp_hdr}"
 
     local found_remote
     found_remote="$(/usr/bin/python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print("1" if d.get("version") else "0")' "${asset_json}")"
@@ -1055,6 +1100,15 @@ check_environment() {
             break
         fi
     done < <(/usr/bin/python3 "${COMMON_PY}" api-urls "${CONFIG_FILE}" "${api_url}")
+    if [[ "${gh_ok}" -eq 0 ]]; then
+        local redir_json
+        if redir_json="$(resolve_latest_stable_via_web_redirect "${repo}" "${http_proxy}")"; then
+            local r_ver
+            r_ver="$(/usr/bin/python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("version") or "")' "${redir_json}")"
+            echo "正常（API 限流回退：通过 releases/latest 零限流直连识别到 v${r_ver}）"
+            gh_ok=1
+        fi
+    fi
     if [[ "${gh_ok}" -eq 0 ]]; then
         echo "不可达（可在 ${CONFIG_FILE} 配置 http_proxy / github_api_proxy / github_download_mirrors，或使用本地收件箱 ${INBOX_DIR}）"
     fi

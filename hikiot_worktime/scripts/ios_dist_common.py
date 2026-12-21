@@ -24,6 +24,7 @@ import shutil
 import subprocess
 import sys
 import time
+import urllib.parse
 from typing import Any, Dict, List, Optional, Tuple
 
 # [AI-ANCHOR: IOS_DIST_CONSTANTS]
@@ -355,6 +356,45 @@ def select_release_ios_asset(
     return best
 
 
+def build_asset_from_redirect_location(
+    repo: str,
+    location_url: str,
+) -> Optional[Dict[str, Any]]:
+    """
+    从 github.com/<repo>/releases/latest 的 302 Location 头解析最新正式版本（绕开共享 IP 的 api.github.com 60次/h 限流）。
+    支持原始 + 或 URL 编码 %2B（如 .../releases/tag/v2.14.1%2B35）。
+    """
+    loc = (location_url or "").strip()
+    if "/releases/tag/" not in loc:
+        return None
+    raw_tag = loc.rsplit("/releases/tag/", 1)[1].split("?", 1)[0].split("#", 1)[0].strip()
+    tag_name = urllib.parse.unquote(raw_tag)
+    parsed = parse_version(tag_name)
+    if not parsed:
+        return None
+    expected_tag = parsed["tag"]
+    if tag_name != expected_tag:
+        return None
+    zip_name = artifact_zip_name(parsed["raw"])
+    checksum_name = f"{zip_name}.sha256"
+    tag_encoded = urllib.parse.quote(expected_tag, safe="")
+    base_dl = f"https://github.com/{repo}/releases/download/{tag_encoded}"
+    return {
+        "version": parsed["raw"],
+        "build_name": parsed["build_name"],
+        "build_number": parsed["build_number"],
+        "tag_name": expected_tag,
+        "prerelease": False,
+        "zip_name": zip_name,
+        "zip_url": f"{base_dl}/{urllib.parse.quote(zip_name, safe='')}",
+        "zip_size": 0,
+        "checksum_name": checksum_name,
+        "checksum_url": f"{base_dl}/{urllib.parse.quote(checksum_name, safe='')}",
+        "published_at": "",
+        "html_url": f"https://github.com/{repo}/releases/tag/{tag_encoded}",
+    }
+
+
 def scan_inbox_artifacts(inbox_dir: str) -> List[Dict[str, Any]]:
     """扫描本地收件箱中通过 SHA-256 校验的 iOS 无签名压缩包（按 build_number 降序）。"""
     if not os.path.isdir(inbox_dir):
@@ -426,6 +466,45 @@ def find_latest_cached_artifact(artifacts_dir: str) -> Optional[Dict[str, Any]]:
         if best is None or item["build_number"] > best["build_number"]:
             best = item
     return best
+
+
+def build_asset_from_redirect_location(
+    repo: str,
+    location_url: str,
+) -> Optional[Dict[str, Any]]:
+    """
+    从 github.com/<repo>/releases/latest 的 302 Location 头解析最新正式版本（绕开共享 IP 的 api.github.com 60次/h 限流）。
+    支持原始 + 或 URL 编码 %2B（如 .../releases/tag/v2.14.1%2B35）。
+    """
+    loc = (location_url or "").strip()
+    if "/releases/tag/" not in loc:
+        return None
+    raw_tag = loc.rsplit("/releases/tag/", 1)[1].split("?", 1)[0].split("#", 1)[0].strip()
+    tag_name = urllib.parse.unquote(raw_tag)
+    parsed = parse_version(tag_name)
+    if not parsed:
+        return None
+    expected_tag = parsed["tag"]
+    if tag_name != expected_tag:
+        return None
+    zip_name = artifact_zip_name(parsed["raw"])
+    checksum_name = f"{zip_name}.sha256"
+    tag_encoded = urllib.parse.quote(expected_tag, safe="")
+    base_dl = f"https://github.com/{repo}/releases/download/{tag_encoded}"
+    return {
+        "version": parsed["raw"],
+        "build_name": parsed["build_name"],
+        "build_number": parsed["build_number"],
+        "tag_name": expected_tag,
+        "prerelease": False,
+        "zip_name": zip_name,
+        "zip_url": f"{base_dl}/{urllib.parse.quote(zip_name, safe='')}",
+        "zip_size": 0,
+        "checksum_name": checksum_name,
+        "checksum_url": f"{base_dl}/{urllib.parse.quote(checksum_name, safe='')}",
+        "published_at": "",
+        "html_url": f"https://github.com/{repo}/releases/tag/{tag_encoded}",
+    }
 
 
 def prune_old_artifacts(artifacts_dir: str, keep: int = DEFAULT_KEEP_ARTIFACTS) -> List[str]:
@@ -1097,6 +1176,10 @@ def _cli_main(argv: List[str]) -> int:
     p_rel.add_argument("release_json_path")
     p_rel.add_argument("--channel", default="stable")
 
+    p_redir = sub.add_parser("asset-from-redirect")
+    p_redir.add_argument("repo")
+    p_redir.add_argument("location_url")
+
     p_urls = sub.add_parser("candidate-urls")
     p_urls.add_argument("config_path")
     p_urls.add_argument("original_url")
@@ -1214,6 +1297,11 @@ def _cli_main(argv: List[str]) -> int:
         with open(args.release_json_path, "r", encoding="utf-8") as f:
             payload = json.load(f)
         res = select_release_ios_asset(payload, channel=args.channel)
+        print(json.dumps(res or {"found": False}, ensure_ascii=False))
+        return 0
+
+    if args.cmd == "asset-from-redirect":
+        res = build_asset_from_redirect_location(args.repo, args.location_url)
         print(json.dumps(res or {"found": False}, ensure_ascii=False))
         return 0
 

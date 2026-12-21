@@ -298,6 +298,23 @@ class IosDistCommonTest(unittest.TestCase):
         self.assertFalse(ok_bad)
         self.assertIn("构建号不符", msg)
 
+    def test_build_asset_from_redirect_location_handles_encoded_plus(self):
+        res = dist.build_asset_from_redirect_location(
+            "liyongzheng666/huayun_worktime",
+            "https://github.com/liyongzheng666/huayun_worktime/releases/tag/v2.14.1%2B35",
+        )
+        self.assertIsNotNone(res)
+        self.assertEqual(res["version"], "2.14.1+35")
+        self.assertEqual(res["build_number"], 35)
+        self.assertEqual(res["zip_name"], "huayun-worktime-v2.14.1+35-ios-unsigned.zip")
+        self.assertIn("v2.14.1%2B35", res["zip_url"])
+        self.assertIsNone(
+            dist.build_asset_from_redirect_location(
+                "liyongzheng666/huayun_worktime",
+                "https://github.com/liyongzheng666/huayun_worktime/releases",
+            )
+        )
+
     def test_prune_old_artifacts_keeps_latest_n(self):
         with tempfile.TemporaryDirectory() as tmp:
             for b in (32, 33, 34, 35):
