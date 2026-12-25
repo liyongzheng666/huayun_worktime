@@ -6,10 +6,13 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../core/constants/constants.dart';
 import '../core/theme/legacy_theme_colors.dart';
 import '../core/theme/theme.dart';
+import '../models/attendance_anomaly.dart';
 import '../models/boss_report_status.dart';
 import '../models/today_wrap_up.dart';
+import '../services/attendance_baseline_service.dart';
 import '../services/boss_credentials_service.dart';
 import '../services/boss_hours_auto_refresh_service.dart';
 import '../services/boss_login_coordinator.dart';
@@ -21,6 +24,8 @@ import '../services/weekly_report_plan_service.dart';
 import '../services/weekly_report_submit_service.dart';
 import '../services/work_log_repository.dart';
 import '../services/work_log_submit_service.dart';
+import '../utils/attendance_anomaly_detector.dart';
+import '../utils/calendar_mark_merge.dart';
 import '../utils/date_helper.dart';
 import '../utils/haptic_utils.dart';
 import '../utils/perf_frame_probe.dart';
@@ -29,6 +34,8 @@ import '../utils/work_log_csv_parser.dart';
 import '../utils/work_log_edit_script.dart';
 import '../utils/work_log_project_list_lookup.dart';
 import '../utils/work_time_calculator.dart';
+import '../widgets/attendance_anomaly_banner.dart';
+import '../widgets/attendance_correction_dialog.dart';
 import '../widgets/boss_constants_dialog.dart';
 import '../widgets/monthly_report_balance_dialog.dart';
 import '../widgets/quick_action_capsule.dart';
@@ -81,6 +88,8 @@ class WorkLogScreenState extends State<WorkLogScreen> {
 
   DateTime _selectedDate = DateHelper.getWorkDate();
   WorkLogDraft? _draft;
+  AttendanceAnomalyContext? _anomalyContext;
+  AttendanceAnomaly? _currentAnomaly;
   String? _sourceName;
   DateTime? _importedAt;
   int _totalCount = 0;
@@ -117,6 +126,33 @@ class WorkLogScreenState extends State<WorkLogScreen> {
 
   /// 供外部（主框架切换 tab 时）触发刷新。
   Future<void> refreshData() => _reload();
+
+  /// 从今日页或月度页纠正工时后，一键跳转对齐华天已提交日报（绝不静默提交）。
+  Future<void> openForBossAlignment(
+    DateTime date, {
+    double? suggestedHours,
+    bool openWeb = false,
+  }) async {
+    if (_submitting || _editingSubmitted) return;
+    setState(() => _selectedDate = date);
+    final expectedLoad = _loadSeq + 1;
+    await _reload(queryBoss: false);
+    if (!mounted ||
+        expectedLoad != _loadSeq ||
+        _loading ||
+        _submitting ||
+        _editingSubmitted ||
+        !DateHelper.isSameDay(_selectedDate, date)) {
+      return;
+    }
+    await _readReportedHours();
+    if (!mounted) return;
+    if (!openWeb && _submittedObjectId != null) {
+      await _editSubmittedLog(prefillHours: suggestedHours);
+    } else {
+      await _openReportSystem();
+    }
+  }
 
   /// 从今日卡片进入对应日期，复用既有互斥、登录与提交确认。
   Future<void> handleWrapUpAction(
@@ -290,6 +326,7 @@ class WorkLogScreenState extends State<WorkLogScreen> {
       _bossUnavailable = false;
       _submittedObjectId = null;
       _submittedRecord = null;
+      _currentAnomaly = null;
     }
 
     try {
@@ -312,6 +349,7 @@ class WorkLogScreenState extends State<WorkLogScreen> {
         _bossConfigured = constants['projectId']?.isNotEmpty == true;
         _loading = false;
       });
+      unawaited(_refreshCurrentDayAnomaly(date, seq));
       unawaited(_readReportedHours());
       if (queryBoss) {
         unawaited(refreshBossHoursSilently(date: date, force: forceBoss));
@@ -341,6 +379,7 @@ class WorkLogScreenState extends State<WorkLogScreen> {
           hours: freshHours,
         );
       });
+      unawaited(_refreshCurrentDayAnomaly(date, seq));
       if (!_repository.hasCustomWorkHoursLoader && hoursChanged) {
         _weekStripKey.currentState?.refresh();
       }
@@ -486,7 +525,26 @@ class WorkLogScreenState extends State<WorkLogScreen> {
         return;
       }
       if (plan.blockedReason case final reason?) {
-        await WeeklyReportDialog.notice(context, reason);
+        if (plan.blockingAnomalies.isNotEmpty) {
+          await WeeklyReportDialog.showBlockedAnomalies(
+            context: context,
+            message: reason,
+            anomalies: plan.blockingAnomalies,
+            onCorrect: (anomaly) async {
+              await _openDurationCorrectionForDate(
+                DateTime.parse(anomaly.dateStr),
+              );
+            },
+            onDismiss: (anomaly) async {
+              await _dismissAnomalyForDate(
+                DateTime.parse(anomaly.dateStr),
+                anomaly,
+              );
+            },
+          );
+        } else {
+          await WeeklyReportDialog.notice(context, reason);
+        }
         return;
       }
       if (plan.rows.isEmpty) {
@@ -971,7 +1029,7 @@ class WorkLogScreenState extends State<WorkLogScreen> {
   }
 
   /// 读取并编辑 App 创建过的那条 BOSS 日志。
-  Future<void> _editSubmittedLog() async {
+  Future<void> _editSubmittedLog({double? prefillHours}) async {
     if (_loading) return;
     final objectId = _submittedObjectId;
     if (objectId == null || _editingSubmitted || _submitting) return;
@@ -1007,6 +1065,7 @@ class WorkLogScreenState extends State<WorkLogScreen> {
       final edited = await WorkLogEditDialog.show(
         context: context,
         record: record,
+        initialHoursOverride: prefillHours,
       );
       if (edited == null || !mounted) return;
 
@@ -1193,6 +1252,7 @@ class WorkLogScreenState extends State<WorkLogScreen> {
     // 改了项目或审核人还接着用上一屏的核对结果，等于没核对。
     String actWork;
     MonthlyReportSnapshot? monthlyBalance;
+    var currentDraft = draft;
     while (true) {
       // 改项目后也会回到这里，审核人确认完成之前不能继续提交。
       if ((constants['auditor'] ?? '').isEmpty) {
@@ -1221,9 +1281,9 @@ class WorkLogScreenState extends State<WorkLogScreen> {
       }
       final outcome = await WorkLogConfirmDialog.show(
         context: context,
-        date: draft.date,
+        date: currentDraft.date,
         entry: entry,
-        hours: draft.hours,
+        hours: currentDraft.hours,
         existingHours: prep.existingHours,
         constants: constants,
         // **永远给「改选」**。以前是「扫到候选才给」，结果清单一空，用户就被
@@ -1231,9 +1291,21 @@ class WorkLogScreenState extends State<WorkLogScreen> {
         // 候选空不是「不能改」，只是「这一趟没扫到」——点了现场重扫即可。
         canChangeProject: true,
         canChangeAuditor: true,
+        canCorrectDuration: true,
+        anomaly: _currentAnomaly,
         balanceService: widget.monthlyBalanceService,
       );
       if (outcome == null || !mounted) return;
+
+      if (outcome.correctDuration) {
+        await _openDurationCorrectionForDate(
+          DateTime.parse(currentDraft.date),
+          promptBossAlignment: false,
+        );
+        if (!mounted) return;
+        currentDraft = _draft ?? currentDraft;
+        continue;
+      }
 
       if (outcome.changeProject) {
         final projects = await _ensureProjects(prep);
@@ -1385,6 +1457,237 @@ class WorkLogScreenState extends State<WorkLogScreen> {
     );
   }
 
+  /// 刷新当前选中日期的本地考勤异常状态（0 次网络请求）。
+  Future<void> _refreshCurrentDayAnomaly(DateTime date, int seq) async {
+    try {
+      final storage = StorageService();
+      final teamNo = await storage.loadTeamNo();
+      if (teamNo == null || teamNo.isEmpty) {
+        if (mounted && seq == _loadSeq) {
+          setState(() {
+            _currentAnomaly = null;
+          });
+        }
+        return;
+      }
+      final dateStr = DateHelper.formatDate(date);
+      final monthKey = DateHelper.formatMonth(date);
+      final monthly = await storage.loadMonthlyData(teamNo, monthKey);
+      final marks = await storage.loadCalendarMarks(teamNo);
+      var row = monthly?[dateStr];
+      final mark = marks[dateStr];
+      if (mark != null) {
+        row = CalendarMarkMerge.applyMark(row ?? const {}, mark);
+      }
+      final anomalyContext = await AttendanceBaselineService(
+        storage: storage,
+      ).loadContext(teamNo: teamNo);
+      if (!mounted ||
+          seq != _loadSeq ||
+          !DateHelper.isSameDay(date, _selectedDate)) {
+        return;
+      }
+      final anomaly = row == null
+          ? null
+          : AttendanceAnomalyDetector.detectDay(
+              dateStr: dateStr,
+              dayData: row,
+              baseline: anomalyContext.baseline,
+              settings: anomalyContext.settings,
+            );
+      setState(() {
+        _anomalyContext = anomalyContext;
+        _currentAnomaly = anomaly;
+      });
+    } catch (_) {
+      // 异常检测失败不阻断工作日志基础展示。
+    }
+  }
+
+  /// 在工作日志页直接打开某日的双模式「修改上班时长」弹层并同步本地缓存与华天对齐提示。
+  Future<void> _openDurationCorrectionForDate(
+    DateTime date, {
+    bool promptBossAlignment = true,
+  }) async {
+    final storage = StorageService();
+    final teamNo = await storage.loadTeamNo();
+    if (teamNo == null || teamNo.isEmpty) {
+      _showMessage('尚未确认考勤团队，请先同步考勤');
+      return;
+    }
+    final dateStr = DateHelper.formatDate(date);
+    final monthKey = DateHelper.formatMonth(date);
+    final monthly = await storage.loadMonthlyData(teamNo, monthKey);
+    final marks = await storage.loadCalendarMarks(teamNo);
+    final rawRow =
+        monthly?[dateStr] ??
+        <String, dynamic>{
+          'type': date.weekday <= 5
+              ? AppConstants.typeWorkday
+              : AppConstants.typeRestDay,
+          'hours': _draft?.date == dateStr ? (_draft?.hours.hours ?? 0.0) : 0.0,
+          'checkIn': _draft?.date == dateStr ? _draft?.hours.rawCheckIn : null,
+          'checkOut': _draft?.date == dateStr
+              ? _draft?.hours.rawCheckOut
+              : null,
+          'isManual': false,
+        };
+    final mark = marks[dateStr];
+    final mergedRow = mark == null
+        ? Map<String, dynamic>.from(rawRow)
+        : CalendarMarkMerge.applyMark(rawRow, mark);
+    final anomalyContext =
+        _anomalyContext ??
+        await AttendanceBaselineService(storage: storage).loadContext(
+          teamNo: teamNo,
+        );
+    if (!mounted) return;
+    final anomaly = AttendanceAnomalyDetector.detectDay(
+      dateStr: dateStr,
+      dayData: mergedRow,
+      baseline: anomalyContext.baseline,
+      settings: anomalyContext.settings,
+    );
+
+    final selected = await AttendanceCorrectionDialog.show(
+      context: context,
+      date: date,
+      dayData: mergedRow,
+      anomaly: anomaly,
+      baseline: anomalyContext.baseline,
+    );
+    if (selected == null || !mounted) return;
+
+    Map<String, dynamic>? updatedMark;
+    if (selected.restoreOriginal) {
+      updatedMark = CalendarMarkMerge.stripCorrectionFields(marks[dateStr]);
+      if (updatedMark == null) {
+        marks.remove(dateStr);
+      } else {
+        marks[dateStr] = updatedMark;
+      }
+      await storage.saveCalendarMarks(teamNo, marks);
+    } else {
+      updatedMark = selected.isDirectHours
+          ? CalendarMarkMerge.buildHoursCorrectionMark(
+              existingMark: marks[dateStr],
+              hours: selected.directHours!,
+            )
+          : CalendarMarkMerge.buildTimeCorrectionMark(
+              existingMark: marks[dateStr],
+              checkIn: selected.checkIn,
+              checkOut: selected.checkOut,
+            );
+      await storage.saveSingleCalendarMark(teamNo, dateStr, updatedMark);
+    }
+
+    // 同步回写既有月度缓存中的该行，确保同会话切页立即一致。
+    if (monthly != null && monthly.containsKey(dateStr)) {
+      final copy = monthly.map(
+        (k, v) => MapEntry(k, Map<String, dynamic>.from(v)),
+      );
+      if (selected.restoreOriginal) {
+        final holidayPlan = await storage.getHolidayPlan(date.year);
+        final defaultType =
+            holidayPlan[dateStr] ??
+            (date.weekday <= 5
+                ? AppConstants.typeWorkday
+                : AppConstants.typeRestDay);
+        final restored = CalendarMarkMerge.restoreDefault(
+          copy[dateStr]!,
+          defaultType,
+        );
+        copy[dateStr] = updatedMark == null
+            ? restored
+            : CalendarMarkMerge.applyMark(restored, updatedMark);
+      } else {
+        copy[dateStr] = CalendarMarkMerge.applyMark(
+          copy[dateStr]!,
+          updatedMark!,
+        );
+      }
+      await storage.saveMonthlyData(teamNo, monthKey, copy);
+    }
+
+    if (!mounted) return;
+    await _reload(queryBoss: false, refreshWeekStrip: true);
+    if (!mounted) return;
+    _showMessage(
+      selected.restoreOriginal ? '已恢复 $dateStr 原始海康打卡' : '已保存 $dateStr 纠正工时',
+    );
+
+    if (!promptBossAlignment) return;
+    final finalRow = updatedMark == null
+        ? CalendarMarkMerge.restoreDefault(
+            mergedRow,
+            date.weekday <= 5
+                ? AppConstants.typeWorkday
+                : AppConstants.typeRestDay,
+          )
+        : CalendarMarkMerge.applyMark(rawRow, updatedMark);
+    final newHours = CalendarMarkMerge.effectiveHours(finalRow);
+    if (newHours > 0) {
+      final mismatch = await AttendanceCorrectionDialog.checkBossMismatch(
+        dateStr: dateStr,
+        correctedHours: newHours,
+        storage: storage,
+      );
+      if (mismatch == null || !mounted) return;
+      final action = await AttendanceCorrectionDialog.promptBossAlignment(
+        context: context,
+        dateStr: dateStr,
+        correctedHours: newHours,
+        bossHours: mismatch.bossHours,
+        canEditRecord: mismatch.canEditRecord,
+      );
+      if (!mounted || action == null || action == BossAlignmentAction.later) {
+        return;
+      }
+      if (action == BossAlignmentAction.editExistingLog) {
+        if (!DateHelper.isSameDay(_selectedDate, date)) {
+          setState(() => _selectedDate = date);
+          await _reload(queryBoss: false);
+          if (!mounted) return;
+        }
+        await _readReportedHours();
+        if (!mounted) return;
+        if (_submittedObjectId != null) {
+          await _editSubmittedLog(prefillHours: newHours);
+        } else {
+          await _openReportSystem();
+        }
+      } else if (action == BossAlignmentAction.openBossWeb) {
+        await _openReportSystem();
+      }
+    }
+  }
+
+  /// 在工作日志页对问题日期执行「确认如实记录」消标。
+  Future<void> _dismissAnomalyForDate(
+    DateTime date,
+    AttendanceAnomaly anomaly,
+  ) async {
+    final storage = StorageService();
+    final teamNo = await storage.loadTeamNo();
+    if (teamNo == null || teamNo.isEmpty) return;
+    final dateStr = DateHelper.formatDate(date);
+    final marks = await storage.loadCalendarMarks(teamNo);
+    final signature = AttendanceAnomalyDetector.punchSignature(
+      checkIn: anomaly.rawCheckIn,
+      checkOut: anomaly.rawCheckOut,
+      apiHours: anomaly.rawHours,
+    );
+    final markData = CalendarMarkMerge.buildDismissAnomalyMark(
+      existingMark: marks[dateStr],
+      punchSignature: signature,
+    );
+    await storage.saveSingleCalendarMark(teamNo, dateStr, markData);
+    if (!mounted) return;
+    await _reload(queryBoss: false, refreshWeekStrip: true);
+    if (!mounted) return;
+    _showMessage('已确认 $dateStr 如实记录');
+  }
+
   /// 月度入口只预览；真正采用仍在某一天的提交确认中完成。
   Future<void> _previewMonthlyBalance() async {
     if (_balanceLoading || _submitting || _editingSubmitted) return;
@@ -1404,6 +1707,15 @@ class WorkLogScreenState extends State<WorkLogScreen> {
       await MonthlyReportBalanceDialog.show(
         context: context,
         snapshot: snapshot,
+        onCorrectAnomaly: (anomaly) async {
+          await _openDurationCorrectionForDate(DateTime.parse(anomaly.dateStr));
+        },
+        onDismissAnomaly: (anomaly) async {
+          await _dismissAnomalyForDate(
+            DateTime.parse(anomaly.dateStr),
+            anomaly,
+          );
+        },
       );
     } catch (_) {
       _showMessage('暂未取得整月数据，请同步考勤和华天工时后重试');
@@ -1541,6 +1853,18 @@ class WorkLogScreenState extends State<WorkLogScreen> {
                     const SizedBox(height: 12),
                     _buildQuickActionsRow(busy: busy),
                     const SizedBox(height: 12),
+                    if (_currentAnomaly != null) ...[
+                      AttendanceAnomalyBanner(
+                        anomaly: _currentAnomaly!,
+                        onCorrectDuration: () =>
+                            _openDurationCorrectionForDate(_selectedDate),
+                        onDismissAnomaly: () => _dismissAnomalyForDate(
+                          _selectedDate,
+                          _currentAnomaly!,
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                    ],
                     RepaintBoundary(child: _buildReportPreviewCard()),
                   ],
                 ),
@@ -1848,12 +2172,65 @@ class WorkLogScreenState extends State<WorkLogScreen> {
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          Text(
-                            '打卡工时',
-                            style: TextStyle(
-                              fontSize: 11,
-                              color: colors.onSurfaceVariant,
-                            ),
+                          Wrap(
+                            spacing: 6,
+                            runSpacing: 2,
+                            crossAxisAlignment: WrapCrossAlignment.center,
+                            children: [
+                              Text(
+                                '打卡工时',
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  color: colors.onSurfaceVariant,
+                                ),
+                              ),
+                              if (hours?.hasManualCorrection == true)
+                                Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 6,
+                                    vertical: 1.5,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: colors.primary.withValues(
+                                      alpha: dark ? 0.25 : 0.12,
+                                    ),
+                                    borderRadius: BorderRadius.circular(99),
+                                  ),
+                                  child: Text(
+                                    '已纠正',
+                                    style: TextStyle(
+                                      fontSize: 10,
+                                      fontWeight: FontWeight.w600,
+                                      color: colors.primary,
+                                    ),
+                                  ),
+                                ),
+                              InkWell(
+                                key: const ValueKey(
+                                  'work-log-correct-duration-btn',
+                                ),
+                                borderRadius: BorderRadius.circular(6),
+                                onTap: _loading
+                                    ? null
+                                    : () => _openDurationCorrectionForDate(
+                                        _selectedDate,
+                                      ),
+                                child: Padding(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 4,
+                                    vertical: 2,
+                                  ),
+                                  child: Text(
+                                    '修改时长',
+                                    style: TextStyle(
+                                      fontSize: 11,
+                                      fontWeight: FontWeight.w600,
+                                      color: colors.primary,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ],
                           ),
                           const SizedBox(height: 4),
                           InkWell(

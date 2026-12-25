@@ -258,6 +258,7 @@ class MonthlyAttendanceRepository {
     DateTime? now,
   }) async {
     final monthData = _copyMonth(currentData);
+    final savedMarks = await _storage.loadCalendarMarks(teamNo);
     final today = now ?? DateTime.now();
     final todayStr = DateFormat('yyyy-MM-dd').format(today);
     var updatedCount = 0;
@@ -276,7 +277,13 @@ class MonthlyAttendanceRepository {
 
       final dateStr = DateFormat('yyyy-MM-dd').format(targetDate);
       final localRow = monthData[dateStr];
-      if (localRow == null || localRow['isManual'] == true) {
+      if (localRow == null) continue;
+      final savedMark = savedMarks[dateStr];
+      // 完全锁定的手工日（且非单边待补下班卡）在智能更新中跳过网络请求；
+      // 单边锁早卡或仅消标的日期仍同步最新原始打卡，再重放用户纠正/消标层。
+      if ((localRow['isManual'] == true ||
+              CalendarMarkMerge.isFullyCorrected(localRow)) &&
+          !CalendarMarkMerge.needsLiveCheckOutSync(localRow)) {
         continue;
       }
 
@@ -291,7 +298,7 @@ class MonthlyAttendanceRepository {
         currentType: currentType,
         attendance: apiData,
         dateStr: dateStr,
-        isManual: false,
+        isManual: localRow['isManual'] == true,
       );
       final needsTypeCorrection =
           typeCorrection != null && typeCorrection != currentType;
@@ -301,10 +308,12 @@ class MonthlyAttendanceRepository {
             localRow[SmartDayTypeHelper.dataSourceStatusKey],
           ) ==
           DayDataSourceStatus.apiConfirmed;
+      final localApiHours =
+          (localRow['apiHours'] as num?)?.toDouble() ?? localData.hours;
       final sameAttendance =
           localData.checkIn == apiData.checkIn &&
           localData.checkOut == apiData.checkOut &&
-          localData.hours == apiData.hours &&
+          localApiHours == apiData.hours &&
           (localRow['isLate'] == true) == apiData.isLate &&
           (localRow['isEarlyLeave'] == true) == apiData.isEarlyLeave &&
           localData.hasCrossDayPunch == apiData.hasCrossDayPunch &&
@@ -351,6 +360,9 @@ class MonthlyAttendanceRepository {
       );
       if (needsTypeCorrection) {
         localRow['type'] = typeCorrection;
+      }
+      if (savedMark != null) {
+        monthData[dateStr] = CalendarMarkMerge.applyMark(localRow, savedMark);
       }
       updatedCount++;
     }
@@ -423,7 +435,17 @@ class MonthlyAttendanceRepository {
     final dateStr = DateHelper.formatDate(targetDate);
     final monthData = _copyMonth(currentData);
     final row = monthData[dateStr];
-    if (row == null || row['isManual'] == true) {
+    if (row == null) {
+      return MonthlyAttendanceUpdateResult(
+        monthlyData: monthData,
+        updatedCount: 0,
+        holidayPlan: await _loadHolidayPlan(selectedMonth),
+      );
+    }
+    final savedMarks = await _storage.loadCalendarMarks(teamNo);
+    final savedMark = savedMarks[dateStr];
+    if ((row['isManual'] == true || CalendarMarkMerge.isFullyCorrected(row)) &&
+        !CalendarMarkMerge.needsLiveCheckOutSync(row)) {
       return MonthlyAttendanceUpdateResult(
         monthlyData: monthData,
         updatedCount: 0,
@@ -460,10 +482,13 @@ class MonthlyAttendanceRepository {
       currentType: row['type'] as String?,
       attendance: attendance,
       dateStr: dateStr,
-      isManual: false,
+      isManual: row['isManual'] == true,
     );
     if (newType != null) {
       row['type'] = newType;
+    }
+    if (savedMark != null) {
+      monthData[dateStr] = CalendarMarkMerge.applyMark(row, savedMark);
     }
 
     await _persistMonth(teamNo, selectedMonth, monthData);
@@ -494,7 +519,17 @@ class MonthlyAttendanceRepository {
     final dateStr = DateHelper.formatDate(targetDate);
     final monthData = _copyMonth(currentData);
     final row = monthData[dateStr];
-    if (row == null || row['isManual'] == true) {
+    if (row == null) {
+      return MonthlyAttendanceUpdateResult(
+        monthlyData: monthData,
+        updatedCount: 0,
+        holidayPlan: await _loadHolidayPlan(selectedMonth),
+      );
+    }
+    final savedMarks = await _storage.loadCalendarMarks(teamNo);
+    final savedMark = savedMarks[dateStr];
+    if ((row['isManual'] == true || CalendarMarkMerge.isFullyCorrected(row)) &&
+        !CalendarMarkMerge.needsLiveCheckOutSync(row)) {
       return MonthlyAttendanceUpdateResult(
         monthlyData: monthData,
         updatedCount: 0,
@@ -581,10 +616,13 @@ class MonthlyAttendanceRepository {
       currentType: row['type'] as String?,
       attendance: attendance,
       dateStr: dateStr,
-      isManual: false,
+      isManual: row['isManual'] == true,
     );
     if (newType != null) {
       row['type'] = newType;
+    }
+    if (savedMark != null) {
+      monthData[dateStr] = CalendarMarkMerge.applyMark(row, savedMark);
     }
 
     await _persistMonth(teamNo, selectedMonth, monthData);
@@ -612,7 +650,8 @@ class MonthlyAttendanceRepository {
     });
 
     monthData.forEach((dateStr, data) {
-      if (data['isManual'] == true && !savedMarks.containsKey(dateStr)) {
+      if (CalendarMarkMerge.hasPersistentUserMark(data) &&
+          !savedMarks.containsKey(dateStr)) {
         final date = DateTime.parse(dateStr);
         final defaultType =
             holidayPlan[dateStr] ??
@@ -629,6 +668,113 @@ class MonthlyAttendanceRepository {
     await _persistMonth(teamNo, selectedMonth, monthData);
     return MonthlyAttendanceUpdateResult(
       monthlyData: monthData,
+      updatedCount: 0,
+      holidayPlan: Map<String, String>.from(holidayPlan),
+    );
+  }
+
+  /// 保存双模式工时纠正（保留原日期类型，不覆盖海康原始打卡快照）。
+  Future<MonthlyAttendanceUpdateResult> saveDurationCorrection({
+    required String teamNo,
+    required DateTime selectedMonth,
+    required Map<String, Map<String, dynamic>> currentData,
+    required String dateStr,
+    String? checkIn,
+    String? checkOut,
+    double? directHours,
+  }) async {
+    final monthData = _copyMonth(currentData);
+    final marks = await _storage.loadCalendarMarks(teamNo);
+    final existingMark = marks[dateStr];
+    final markData = directHours != null
+        ? CalendarMarkMerge.buildHoursCorrectionMark(
+            existingMark: existingMark,
+            hours: directHours,
+          )
+        : CalendarMarkMerge.buildTimeCorrectionMark(
+            existingMark: existingMark,
+            checkIn: checkIn,
+            checkOut: checkOut,
+          );
+
+    await _storage.saveSingleCalendarMark(teamNo, dateStr, markData);
+    final row = monthData[dateStr];
+    if (row != null) {
+      monthData[dateStr] = CalendarMarkMerge.applyMark(row, markData);
+    }
+
+    await _persistMonth(teamNo, selectedMonth, monthData);
+    return MonthlyAttendanceUpdateResult(
+      monthlyData: _copyMonth(monthData),
+      updatedCount: 0,
+      holidayPlan: await _loadHolidayPlan(selectedMonth),
+    );
+  }
+
+  /// 「确认如实记录」消标，保留原打卡与类型，同步不变时不重置。
+  Future<MonthlyAttendanceUpdateResult> dismissAnomaly({
+    required String teamNo,
+    required DateTime selectedMonth,
+    required Map<String, Map<String, dynamic>> currentData,
+    required String dateStr,
+    required String punchSignature,
+  }) async {
+    final monthData = _copyMonth(currentData);
+    final marks = await _storage.loadCalendarMarks(teamNo);
+    final markData = CalendarMarkMerge.buildDismissAnomalyMark(
+      existingMark: marks[dateStr],
+      punchSignature: punchSignature,
+    );
+
+    await _storage.saveSingleCalendarMark(teamNo, dateStr, markData);
+    final row = monthData[dateStr];
+    if (row != null) {
+      monthData[dateStr] = CalendarMarkMerge.applyMark(row, markData);
+    }
+
+    await _persistMonth(teamNo, selectedMonth, monthData);
+    return MonthlyAttendanceUpdateResult(
+      monthlyData: _copyMonth(monthData),
+      updatedCount: 0,
+      holidayPlan: await _loadHolidayPlan(selectedMonth),
+    );
+  }
+
+  /// 仅清除手工工时纠正与消标，恢复按原始海康打卡计算（如无手工类型则一并清理）。
+  Future<MonthlyAttendanceUpdateResult> clearDurationCorrection({
+    required String teamNo,
+    required DateTime selectedMonth,
+    required Map<String, Map<String, dynamic>> currentData,
+    required Map<String, String> holidayPlan,
+    required String dateStr,
+  }) async {
+    final monthData = _copyMonth(currentData);
+    final marks = await _storage.loadCalendarMarks(teamNo);
+    final stripped = CalendarMarkMerge.stripCorrectionFields(marks[dateStr]);
+    if (stripped == null) {
+      marks.remove(dateStr);
+    } else {
+      marks[dateStr] = stripped;
+    }
+    await _storage.saveCalendarMarks(teamNo, marks);
+
+    final row = monthData[dateStr];
+    if (row != null) {
+      final date = DateTime.parse(dateStr);
+      final defaultType =
+          holidayPlan[dateStr] ??
+          (date.weekday <= 5
+              ? AppConstants.typeWorkday
+              : AppConstants.typeRestDay);
+      final restored = CalendarMarkMerge.restoreDefault(row, defaultType);
+      monthData[dateStr] = stripped == null
+          ? restored
+          : CalendarMarkMerge.applyMark(restored, stripped);
+    }
+
+    await _persistMonth(teamNo, selectedMonth, monthData);
+    return MonthlyAttendanceUpdateResult(
+      monthlyData: _copyMonth(monthData),
       updatedCount: 0,
       holidayPlan: Map<String, String>.from(holidayPlan),
     );
@@ -769,7 +915,8 @@ class MonthlyAttendanceRepository {
       hours: attendance.hours,
       dateStr: dateStr,
       isManual: isManual,
-      hasCheckIn: attendance.hasValidData,
+      hasCheckIn: attendance.hasCheckIn,
+      hasCheckOut: attendance.hasCheckOut,
       dataSourceStatus: DayDataSourceStatus.apiConfirmed,
     );
     if (inferred != null && inferred != currentType) {

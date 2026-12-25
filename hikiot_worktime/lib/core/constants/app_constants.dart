@@ -23,6 +23,15 @@ class AppConstants {
   /// 默认跨天时间点（分钟，04:00 = 240）
   static const int defaultCrossDayMinutes = 4 * 60;
 
+  /// 默认疑似早上忘打卡的偏晚判定阈值（分钟）
+  static const int defaultLateThresholdMinutes = 60;
+
+  /// 自动统计日常上班时间所需的最小有效工作日样本天数
+  static const int minBaselineSampleDays = 3;
+
+  /// 自动统计日常上班时间回溯的最大自然天数
+  static const int baselineLookbackDays = 60;
+
   /// 最早可查询日期
   static final DateTime earliestDate = DateTime(2025, 8, 20);
 

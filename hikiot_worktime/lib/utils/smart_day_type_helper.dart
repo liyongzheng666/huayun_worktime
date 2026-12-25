@@ -1,4 +1,5 @@
 import '../core/constants/constants.dart';
+import 'calendar_mark_merge.dart';
 import 'date_helper.dart';
 
 enum DayDataSourceStatus { unknown, apiConfirmed }
@@ -55,7 +56,9 @@ class SmartDayTypeHelper {
     required String todayStr,
   }) {
     if (dateStr.compareTo(todayStr) >= 0) return false;
-    if (row['isManual'] == true) return true;
+    if (row['isManual'] == true || CalendarMarkMerge.isFullyCorrected(row)) {
+      return true;
+    }
     return parseDataSourceStatus(row[dataSourceStatusKey]) ==
             DayDataSourceStatus.apiConfirmed &&
         row[intradayOnlyKey] != true;
@@ -84,7 +87,8 @@ class SmartDayTypeHelper {
   /// [hours] 当日工时
   /// [dateStr] 日期字符串 (yyyy-MM-dd)
   /// [isManual] 是否手动标记
-  /// [hasCheckIn] 是否有打卡记录 (用于识别只打了一次卡也算加班的情况)
+  /// [hasCheckIn] 是否有任意打卡记录（上班或下班任一有效打卡均视为有打卡）
+  /// [hasCheckOut] 是否有下班打卡记录（与 [hasCheckIn] 任一为 true 均阻止误判请假）
   /// [dataSourceStatus] 是否已由 API 成功确认该日数据
   ///
   /// 返回推断后的类型，如果不需要修改则返回 null
@@ -94,28 +98,29 @@ class SmartDayTypeHelper {
     required String dateStr,
     bool isManual = false,
     bool hasCheckIn = false,
+    bool hasCheckOut = false,
     DayDataSourceStatus dataSourceStatus = DayDataSourceStatus.unknown,
     DateTime? currentWorkDate,
   }) {
     // 手动标记不做修改
     if (isManual) return null;
 
+    final hasAnyPunch = hasCheckIn || hasCheckOut;
     final today = DateHelper.formatDate(
       currentWorkDate ?? DateHelper.getWorkDate(),
     );
 
     // 非工作日有工时 OR 有打卡记录 → 加班日
     // 即使只打了一次卡(工时为0),只要是休息日且去打卡了,也应视为加班
-    if ((hours > 0 || hasCheckIn) && isRestDayType(currentType)) {
+    if ((hours > 0 || hasAnyPunch) && isRestDayType(currentType)) {
       return AppConstants.typeOvertime;
     }
 
-    // 工作日无工时且是过去日期 → 请假
-    // 注意: 这里不考虑 hasCheckIn, 因为工作日只有上班卡没下班卡算异常缺卡, 不算完全的"工作", 但也不算"请假"
-    //      通常工作日缺卡会显示异常, 由用户手动处理或补卡. 此处"请假"主要针对完全未打卡的情况.
+    // 工作日无工时且完全无任何打卡记录（既无早卡也无晚卡）且是过去日期 → 请假
+    // 只有早卡或只有晚卡均属于异常缺卡，不能误判成请假。
     if (dataSourceStatus == DayDataSourceStatus.apiConfirmed &&
         hours == 0 &&
-        !hasCheckIn &&
+        !hasAnyPunch &&
         isWorkdayType(currentType) &&
         dateStr.compareTo(today) < 0) {
       return AppConstants.typeLeave;
@@ -136,8 +141,11 @@ class SmartDayTypeHelper {
       final hours = (data['hours'] ?? 0.0) as num;
       final currentType = data['type'] as String?;
       final checkIn = data['checkIn'] as String?;
+      final checkOut = data['checkOut'] as String?;
       final hasCheckIn =
           checkIn != null && checkIn.isNotEmpty && checkIn != '-';
+      final hasCheckOut =
+          checkOut != null && checkOut.isNotEmpty && checkOut != '-';
       final dataSourceStatus = parseDataSourceStatus(data[dataSourceStatusKey]);
 
       final newType = inferDayType(
@@ -146,6 +154,7 @@ class SmartDayTypeHelper {
         dateStr: dateStr,
         isManual: isManual,
         hasCheckIn: hasCheckIn,
+        hasCheckOut: hasCheckOut,
         dataSourceStatus: dataSourceStatus,
       );
 

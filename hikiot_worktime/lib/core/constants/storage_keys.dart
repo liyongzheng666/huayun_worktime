@@ -77,6 +77,18 @@ class StorageKeys {
   /// 下班提醒时间
   static const String eveningReminderTime = 'evening_reminder_time';
 
+  // ============ 考勤异常检测相关 ============
+  /// 考勤异常检测总开关（默认开启）
+  static const String attendanceAnomalyEnabled = 'attendance_anomaly_enabled';
+
+  /// 手动固定的日常上班时间（HH:mm，为空表示按历史打卡中位数自动统计）
+  static const String attendanceBaselineManualStart =
+      'attendance_baseline_manual_start';
+
+  /// 疑似早上忘打卡的偏晚判定阈值（分钟，默认 60）
+  static const String attendanceLateThresholdMinutes =
+      'attendance_late_threshold_minutes';
+
   // ============ 工作日志相关 ============
   /// 导入的工作日志条目（按日期归档的 JSON）
   static const String workLogEntries = 'work_log_entries';

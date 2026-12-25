@@ -265,6 +265,12 @@ void main() {
 
   testWidgets('4.10建议保持整数格式，不被浮点输入解析变成4.09', (tester) async {
     await fixture.seed(hours: const [4.12, 4.08]);
+    // 该用例专门验证 4.10 整数精度格式化，先将这两日确认为如实记录以通过不足 8H 异常拦截。
+    await fixture.storage.saveCalendarMarks('test-team', {
+      '2026-09-01': {'isManual': false, 'anomalyDismissed': true},
+      '2026-09-02': {'isManual': false, 'anomalyDismissed': true},
+      '2026-09-03': {'isManual': false, 'anomalyDismissed': true},
+    });
     await open(tester, hours: 4.12);
     await adopt(tester);
     await tester.tap(find.text('确认提交'));

@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import '../models/attendance_anomaly.dart';
 import '../models/today_wrap_up.dart';
 import '../services/xiao_cai_controller.dart';
 import '../utils/date_helper.dart';
@@ -9,6 +10,7 @@ import '../utils/haptic_utils.dart';
 import '../utils/work_log_csv_parser.dart';
 import '../utils/work_time_calculator.dart';
 import '../utils/xiao_cai_mood.dart';
+import 'attendance_anomaly_banner.dart';
 import 'xiao_cai_mascot.dart';
 
 /// 工作台只展示页面已确认的数据，操作仍交由原页面处理。
@@ -21,8 +23,14 @@ class IosWorkbench extends StatelessWidget {
     required this.onSelectDate,
     required this.onAction,
     required this.onEditAttendance,
+    this.onCorrectDuration,
+    this.onDismissAnomaly,
     this.monthHours,
     this.attendanceData,
+    this.effectiveCheckIn,
+    this.effectiveCheckOut,
+    this.hasManualCorrection = false,
+    this.anomaly,
     this.summary,
     this.entry,
     this.updatedAt,
@@ -38,6 +46,10 @@ class IosWorkbench extends StatelessWidget {
   final double hours;
   final double? monthHours;
   final Map<String, dynamic>? attendanceData;
+  final String? effectiveCheckIn;
+  final String? effectiveCheckOut;
+  final bool hasManualCorrection;
+  final AttendanceAnomaly? anomaly;
   final TodayWrapUpSummary? summary;
   final WorkLogEntry? entry;
   final DateTime? updatedAt;
@@ -51,6 +63,8 @@ class IosWorkbench extends StatelessWidget {
   final ValueChanged<DateTime> onSelectDate;
   final ValueChanged<TodayWrapUpAction> onAction;
   final VoidCallback onEditAttendance;
+  final VoidCallback? onCorrectDuration;
+  final VoidCallback? onDismissAnomaly;
 
   String _time(Object? value) =>
       value is String && value.trim().isNotEmpty ? value.trim() : '待确认';
@@ -185,7 +199,9 @@ class IosWorkbench extends StatelessWidget {
                     _CheckoutEstimate(
                       selectedDate: selectedDate,
                       checkIn: WorkTimeCalculator.parseTimeToMinutes(
-                        _time(attendanceData?['checkInTime']),
+                        _time(
+                          effectiveCheckIn ?? attendanceData?['checkInTime'],
+                        ),
                       ),
                       attendanceFailed: attendanceFailed,
                       clock: clock ?? DateTime.now,
@@ -194,6 +210,14 @@ class IosWorkbench extends StatelessWidget {
                       summary: status,
                       xiaoCaiController: xiaoCaiController,
                     ),
+                  if (anomaly != null && onCorrectDuration != null) ...[
+                    AttendanceAnomalyBanner(
+                      anomaly: anomaly!,
+                      onCorrectDuration: onCorrectDuration!,
+                      onDismissAnomaly: onDismissAnomaly,
+                    ),
+                    const SizedBox(height: 12),
+                  ],
                   Container(
                     decoration: BoxDecoration(
                       color: colors.surfaceContainerLow,
@@ -209,9 +233,13 @@ class IosWorkbench extends StatelessWidget {
                             children: [
                               Expanded(
                                 child: _Metric(
-                                  label: '今日工时',
+                                  label: hasManualCorrection
+                                      ? '今日工时 · 已纠正'
+                                      : '今日工时',
                                   value:
-                                      attendanceFailed || attendanceData == null
+                                      !hasManualCorrection &&
+                                          (attendanceFailed ||
+                                              attendanceData == null)
                                       ? null
                                       : hours,
                                 ),
@@ -235,22 +263,37 @@ class IosWorkbench extends StatelessWidget {
                             horizontal: 16,
                             vertical: 10,
                           ),
-                          child: Row(
+                          child: Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
-                              Expanded(
-                                child: Text(
-                                  '上班  ${_time(attendanceData?['checkInTime'])}',
-                                  style: theme.textTheme.bodySmall,
-                                ),
+                              Row(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Expanded(
+                                    child: Text(
+                                      '上班  ${_time(effectiveCheckIn ?? attendanceData?['checkInTime'])}',
+                                      style: theme.textTheme.bodySmall,
+                                    ),
+                                  ),
+                                  const SizedBox(width: 12),
+                                  Expanded(
+                                    child: Text(
+                                      '下班  ${_time(effectiveCheckOut ?? attendanceData?['checkOutTime'])}',
+                                      style: theme.textTheme.bodySmall,
+                                    ),
+                                  ),
+                                ],
                               ),
-                              const SizedBox(width: 12),
-                              Expanded(
-                                child: Text(
-                                  '下班  ${_time(attendanceData?['checkOutTime'])}',
-                                  style: theme.textTheme.bodySmall,
+                              if (hasManualCorrection) ...[
+                                const SizedBox(height: 4),
+                                Text(
+                                  '原始打卡：上班 ${_time(attendanceData?['checkInTime'])} · 下班 ${_time(attendanceData?['checkOutTime'])}',
+                                  style: theme.textTheme.labelSmall?.copyWith(
+                                    color: colors.onSurfaceVariant,
+                                    fontSize: 10.5,
+                                  ),
                                 ),
-                              ),
+                              ],
                             ],
                           ),
                         ),
@@ -259,17 +302,41 @@ class IosWorkbench extends StatelessWidget {
                   ),
                   Align(
                     alignment: Alignment.centerRight,
-                    child: TextButton(
-                      onPressed: isRefreshing
-                          ? null
-                          : () {
-                              unawaited(HapticUtils.lightImpact());
-                              onEditAttendance();
-                            },
-                      child: const Text(
-                        '核对工时与类型',
-                        style: TextStyle(fontSize: 12),
-                      ),
+                    child: Wrap(
+                      alignment: WrapAlignment.end,
+                      spacing: 4,
+                      children: [
+                        if (onCorrectDuration != null)
+                          TextButton.icon(
+                            key: const ValueKey('workbench-correct-duration'),
+                            onPressed: isRefreshing
+                                ? null
+                                : () {
+                                    unawaited(HapticUtils.lightImpact());
+                                    onCorrectDuration!();
+                                  },
+                            icon: const Icon(
+                              Icons.edit_calendar_outlined,
+                              size: 14,
+                            ),
+                            label: const Text(
+                              '修改上班时长',
+                              style: TextStyle(fontSize: 12),
+                            ),
+                          ),
+                        TextButton(
+                          onPressed: isRefreshing
+                              ? null
+                              : () {
+                                  unawaited(HapticUtils.lightImpact());
+                                  onEditAttendance();
+                                },
+                          child: const Text(
+                            '核对工时与类型',
+                            style: TextStyle(fontSize: 12),
+                          ),
+                        ),
+                      ],
                     ),
                   ),
                   if (loadFailed)

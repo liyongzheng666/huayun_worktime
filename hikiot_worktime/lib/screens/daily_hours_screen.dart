@@ -6,10 +6,15 @@ import 'package:intl/intl.dart';
 import 'package:intl/date_symbol_data_local.dart';
 import '../core/constants/constants.dart';
 import '../core/theme/legacy_theme_colors.dart';
+import '../models/attendance_anomaly.dart';
+import '../services/attendance_baseline_service.dart';
 import '../services/daily_attendance_repository.dart';
 import '../services/platform_capabilities.dart';
 import '../services/today_wrap_up_service.dart';
 import '../models/today_wrap_up.dart';
+import '../utils/attendance_anomaly_detector.dart';
+import '../widgets/attendance_anomaly_banner.dart';
+import '../widgets/attendance_correction_dialog.dart';
 import '../widgets/ios_workbench.dart';
 import '../utils/workbench_month_hours.dart';
 import '../services/storage_service.dart';
@@ -36,6 +41,12 @@ class DailyHoursScreen extends StatefulWidget {
   final DateTime Function()? wrapUpClock;
   final Future<void> Function(TodayWrapUpAction action, DateTime date)?
   onWrapUpAction;
+  final Future<void> Function(
+    DateTime date, {
+    double? suggestedHours,
+    bool openWeb,
+  })?
+  onOpenWorkLogAlignment;
 
   const DailyHoursScreen({
     super.key,
@@ -45,6 +56,7 @@ class DailyHoursScreen extends StatefulWidget {
     this.todayWrapUpService,
     this.wrapUpClock,
     this.onWrapUpAction,
+    this.onOpenWorkLogAlignment,
   });
 
   @override
@@ -56,7 +68,9 @@ class DailyHoursScreenState extends State<DailyHoursScreen>
   final StorageService _storage = StorageService();
   late final DailyAttendanceRepository _dailyRepository;
   late final TodayWrapUpService _wrapUpService;
+  late final AttendanceBaselineService _baselineService;
   TodayWrapUpData? _wrapUpData;
+  AttendanceAnomalyContext? _anomalyContext;
   double? _monthHours;
   bool _wrapUpLoading = false;
   bool _wrapUpError = false;
@@ -90,6 +104,7 @@ class DailyHoursScreenState extends State<DailyHoursScreen>
     _dailyRepository =
         widget.dailyRepository ?? DailyAttendanceRepository(storage: _storage);
     _wrapUpService = widget.todayWrapUpService ?? TodayWrapUpService();
+    _baselineService = AttendanceBaselineService(storage: _storage);
     WidgetsBinding.instance.addObserver(this);
     initializeDateFormatting('zh_CN', null);
     _loadPinnedTarget();
@@ -149,10 +164,25 @@ class DailyHoursScreenState extends State<DailyHoursScreen>
         row[SmartDayTypeHelper.dataSourceStatusKey],
       );
       final confirmed =
-          row['isManual'] == true || status == DayDataSourceStatus.apiConfirmed;
+          row['isManual'] == true ||
+          CalendarMarkMerge.hasManualCorrection(row) ||
+          status == DayDataSourceStatus.apiConfirmed;
       if (!confirmed && cachedHours == null) return;
+      final anomalyContext = await _baselineService.loadContext(
+        teamNo: teamNo,
+        referenceDate: _wrapUpNow,
+      );
+      if (!mounted ||
+          _dailyLoadSeq > 0 ||
+          _dayData != null ||
+          _attendanceData != null ||
+          !DateHelper.isSameDay(date, _selectedDate)) {
+        return;
+      }
 
       setState(() {
+        _teamNo = teamNo;
+        _anomalyContext = anomalyContext;
         _dayData = Map<String, dynamic>.from(row!);
         _attendanceData = {
           'checkInTime': row['checkIn'],
@@ -332,6 +362,11 @@ class DailyHoursScreenState extends State<DailyHoursScreen>
       _dayData = result.dayData.isEmpty ? null : result.dayData;
       _attendanceData = result.attendanceData;
       _attendanceFailed = result.attendanceData == null;
+      _anomalyContext = await _baselineService.loadContext(
+        teamNo: _teamNo,
+        referenceDate: _wrapUpNow,
+      );
+      if (!mounted || seq != _dailyLoadSeq) return;
 
       if (result.status == DailyAttendanceLoadStatus.missingToken) {
         await TokenExpiredService.handleTokenExpired(context);
@@ -398,7 +433,19 @@ class DailyHoursScreenState extends State<DailyHoursScreen>
         team != _teamNo) {
       return;
     }
-    setState(() => _monthHours = hours);
+    final anomalyContext = await _baselineService.loadContext(
+      teamNo: team,
+      referenceDate: _wrapUpNow,
+    );
+    if (!mounted ||
+        !DateHelper.isSameDay(date, _selectedDate) ||
+        team != _teamNo) {
+      return;
+    }
+    setState(() {
+      _monthHours = hours;
+      _anomalyContext = anomalyContext;
+    });
   }
 
   Future<void> _selectWorkbenchDate(DateTime date) async {
@@ -496,37 +543,140 @@ class DailyHoursScreenState extends State<DailyHoursScreen>
     }
   }
 
-  /// 计算工时
+  /// 计算工时（统一委托给 CalendarMarkMerge，确保与月度/日志口径一致）
   double _calculateHours() {
-    final type = _dayData?['type'] ?? AppConstants.typeWorkday;
+    return CalendarMarkMerge.effectiveHours(
+      _dayData,
+      attendanceData: _attendanceData,
+    );
+  }
 
-    // 如果是自定义类型 或 (出差且自定义工时), 从dayData获取工时
-    if ((type == AppConstants.typeCustom ||
-            (type == AppConstants.typeBusinessTrip &&
-                _dayData?['isCustomHours'] == true)) &&
-        _dayData != null) {
-      final hours = _dayData!['hours'];
-      if (hours is double) return hours;
-      if (hours is int) return hours.toDouble();
+  AttendanceAnomaly? get _currentAnomaly {
+    final context = _anomalyContext;
+    final dayData = _dayData;
+    if (context == null || dayData == null) return null;
+    return AttendanceAnomalyDetector.detectDay(
+      dateStr: DateHelper.formatDate(_selectedDate),
+      dayData: dayData,
+      attendanceData: _attendanceData,
+      baseline: context.baseline,
+      settings: context.settings,
+      now: _wrapUpNow,
+    );
+  }
+
+  /// 打开双模式「修改上班时长」弹层，并在保存后检查华天已填工时是否需要对齐。
+  Future<void> _showDurationCorrectionDialog() async {
+    final anomalyContext =
+        _anomalyContext ??
+        await _baselineService.loadContext(
+          teamNo: _teamNo,
+          referenceDate: _wrapUpNow,
+        );
+    if (!mounted) return;
+    final selected = await AttendanceCorrectionDialog.show(
+      context: context,
+      date: _selectedDate,
+      dayData: _dayData,
+      attendanceData: _attendanceData,
+      anomaly: _currentAnomaly,
+      baseline: anomalyContext.baseline,
+      now: _wrapUpNow,
+    );
+    if (selected == null || !mounted) return;
+
+    DailyMarkMutationResult? mutation;
+    if (selected.restoreOriginal) {
+      mutation = await _dailyRepository.clearDurationCorrection(
+        selectedDate: _selectedDate,
+        currentData: _dayData ?? <String, dynamic>{},
+        holidayPlan: _holidayPlan,
+        attendanceData: _attendanceData,
+        teamNo: _teamNo,
+      );
+    } else {
+      mutation = await _dailyRepository.saveDurationCorrection(
+        selectedDate: _selectedDate,
+        currentData: _dayData ?? <String, dynamic>{},
+        attendanceData: _attendanceData,
+        checkIn: selected.checkIn,
+        checkOut: selected.checkOut,
+        directHours: selected.directHours,
+        teamNo: _teamNo,
+      );
     }
+    if (mutation == null || !mounted) return;
 
-    // 出差默认8小时
-    if (type == AppConstants.typeBusinessTrip) {
-      return 8.0;
+    setState(() {
+      _teamNo = mutation!.teamNo;
+      _dayData = mutation.dayData;
+      _anomalyContext = anomalyContext;
+    });
+    await refreshMonthCache();
+    if (!mounted) return;
+
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(selected.restoreOriginal ? '已恢复按原始海康打卡计算' : '已保存纠正工时'),
+      ),
+    );
+
+    final newHours = _calculateHours();
+    if (newHours > 0) {
+      await _promptBossAlignmentIfNeeded(_selectedDate, newHours);
     }
+  }
 
-    // 其他情况从考勤数据计算工时
-    if (_attendanceData != null) {
-      final checkIn = _attendanceData!['checkInTime'] as String?;
-      final checkOut = _attendanceData!['checkOutTime'] as String?;
+  /// 「确认如实记录」消标。
+  Future<void> _dismissCurrentAnomaly() async {
+    final dayData = _dayData;
+    if (dayData == null) return;
+    final signature = AttendanceAnomalyDetector.punchSignatureFromRow(
+      dayData,
+      attendanceData: _attendanceData,
+    );
+    final mutation = await _dailyRepository.dismissAnomaly(
+      selectedDate: _selectedDate,
+      currentData: dayData,
+      punchSignature: signature,
+      teamNo: _teamNo,
+    );
+    if (mutation == null || !mounted) return;
+    setState(() {
+      _teamNo = mutation.teamNo;
+      _dayData = mutation.dayData;
+    });
+    ScaffoldMessenger.of(
+      context,
+    ).showSnackBar(const SnackBar(content: Text('已确认如实记录，取消问题标记')));
+  }
 
-      if (checkIn != null && checkOut != null) {
-        // 使用统一的工时计算工具类
-        return WorkTimeCalculator.calculateWorkHoursStr(checkIn, checkOut);
-      }
+  Future<void> _promptBossAlignmentIfNeeded(
+    DateTime date,
+    double correctedHours,
+  ) async {
+    final dateStr = DateHelper.formatDate(date);
+    final mismatch = await AttendanceCorrectionDialog.checkBossMismatch(
+      dateStr: dateStr,
+      correctedHours: correctedHours,
+      storage: _storage,
+    );
+    if (mismatch == null || !mounted) return;
+    final action = await AttendanceCorrectionDialog.promptBossAlignment(
+      context: context,
+      dateStr: dateStr,
+      correctedHours: correctedHours,
+      bossHours: mismatch.bossHours,
+      canEditRecord: mismatch.canEditRecord,
+    );
+    if (!mounted || action == null || action == BossAlignmentAction.later) {
+      return;
     }
-
-    return 0.0;
+    await widget.onOpenWorkLogAlignment?.call(
+      date,
+      suggestedHours: correctedHours,
+      openWeb: action == BossAlignmentAction.openBossWeb,
+    );
   }
 
   /// 根据当前手机时间计算工时(用于目标进度开关关闭时)
@@ -663,6 +813,16 @@ class DailyHoursScreenState extends State<DailyHoursScreen>
   Widget build(BuildContext context) {
     final hours = _calculateHours();
     final type = _dayData?['type'] ?? AppConstants.typeWorkday;
+    final effCheckIn = CalendarMarkMerge.effectiveCheckIn(
+      _dayData,
+      attendanceData: _attendanceData,
+    );
+    final effCheckOut = CalendarMarkMerge.effectiveCheckOut(
+      _dayData,
+      attendanceData: _attendanceData,
+    );
+    final hasCorrection = CalendarMarkMerge.hasManualCorrection(_dayData);
+    final anomaly = _currentAnomaly;
     final useWorkbench =
         PlatformCapabilities.supportsTodayWrapUp &&
         _isWrapUpToday(_selectedDate);
@@ -681,6 +841,8 @@ class DailyHoursScreenState extends State<DailyHoursScreen>
             effectiveHours: hours,
             attendanceFailed: _attendanceFailed,
             now: _wrapUpNow,
+            anomaly: anomaly,
+            hasManualCorrection: hasCorrection,
           );
 
     return Stack(
@@ -712,6 +874,10 @@ class DailyHoursScreenState extends State<DailyHoursScreen>
                     hours: hours,
                     monthHours: _monthHours,
                     attendanceData: _attendanceData,
+                    effectiveCheckIn: effCheckIn,
+                    effectiveCheckOut: effCheckOut,
+                    hasManualCorrection: hasCorrection,
+                    anomaly: anomaly,
                     attendanceFailed: _attendanceFailed,
                     dayType: type,
                     summary: summary,
@@ -724,6 +890,8 @@ class DailyHoursScreenState extends State<DailyHoursScreen>
                     onSelectDate: _selectWorkbenchDate,
                     onAction: _handleWrapUpAction,
                     onEditAttendance: _showEditDialog,
+                    onCorrectDuration: _showDurationCorrectionDialog,
+                    onDismissAnomaly: _dismissCurrentAnomaly,
                   ),
                 )
               : HapticRefreshIndicator(
@@ -739,6 +907,14 @@ class DailyHoursScreenState extends State<DailyHoursScreen>
                         const SizedBox(height: 12),
                         _buildTypeWarning(type),
                         const SizedBox(height: 12),
+                        if (anomaly != null) ...[
+                          AttendanceAnomalyBanner(
+                            anomaly: anomaly,
+                            onCorrectDuration: _showDurationCorrectionDialog,
+                            onDismissAnomaly: _dismissCurrentAnomaly,
+                          ),
+                          const SizedBox(height: 12),
+                        ],
                         if (_hasCrossDayPunch) ...[
                           _buildCrossDayPunchReminder(),
                           const SizedBox(height: 12),
@@ -834,7 +1010,10 @@ class DailyHoursScreenState extends State<DailyHoursScreen>
 
   /// 类型提示警告（放在顶部）
   Widget _buildTypeWarning(String type) {
-    final isManual = _dayData?['isManual'] ?? false;
+    final isManual =
+        (_dayData?['isManual'] == true) ||
+        CalendarMarkMerge.hasManualCorrection(_dayData);
+    final hasCorrection = CalendarMarkMerge.hasManualCorrection(_dayData);
 
     // 获取类型颜色
     Color typeColor;
@@ -924,7 +1103,7 @@ class DailyHoursScreenState extends State<DailyHoursScreen>
                   borderRadius: BorderRadius.circular(8),
                 ),
                 child: Text(
-                  isManual ? '手动' : '自动',
+                  hasCorrection ? '已纠正' : (isManual ? '手动' : '自动'),
                   style: TextStyle(
                     fontSize: 10,
                     color: isManual ? Colors.orange[700] : Colors.green[700],
@@ -1182,12 +1361,19 @@ class DailyHoursScreenState extends State<DailyHoursScreen>
     );
   }
 
-  /// 上下班打卡时间卡片
+  /// 上下班打卡时间卡片（修复仅打下班卡时整张卡片隐藏的问题，并展示纠正后生效时间）
   Widget _buildCheckInOutCard() {
-    final checkIn = _attendanceData?['checkInTime'] as String?;
-    final checkOut = _attendanceData?['checkOutTime'] as String?;
+    final checkIn = CalendarMarkMerge.effectiveCheckIn(
+      _dayData,
+      attendanceData: _attendanceData,
+    );
+    final checkOut = CalendarMarkMerge.effectiveCheckOut(
+      _dayData,
+      attendanceData: _attendanceData,
+    );
+    final hasCorrection = CalendarMarkMerge.hasManualCorrection(_dayData);
 
-    if (checkIn == null) {
+    if (checkIn == null && checkOut == null && !hasCorrection) {
       return const SizedBox.shrink();
     }
 
@@ -1203,82 +1389,120 @@ class DailyHoursScreenState extends State<DailyHoursScreen>
           ),
           child: Padding(
             padding: const EdgeInsets.all(16),
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.spaceAround,
+            child: Column(
               children: [
-                Expanded(
-                  child: Column(
-                    children: [
-                      Icon(Icons.login, color: Colors.green[600], size: 20),
-                      const SizedBox(height: 8),
-                      Text(
-                        '上班打卡',
-                        style: TextStyle(
-                          fontSize: 12,
-                          color: LegacyThemeColors.muted(context, Colors.grey),
-                        ),
-                      ),
-                      const SizedBox(height: 4),
-                      Text(
-                        checkIn,
-                        style: TextStyle(
-                          fontSize: 18,
-                          fontWeight: FontWeight.bold,
-                          color: Colors.green[700],
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-                Container(
-                  width: 1,
-                  height: 50,
-                  color: LegacyThemeColors.border(context, Colors.grey[300]!),
-                ),
-                Expanded(
-                  child: Column(
-                    children: [
-                      Icon(
-                        Icons.logout,
-                        color: checkOut != null
-                            ? Colors.orange[600]
-                            : LegacyThemeColors.border(
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceAround,
+                  children: [
+                    Expanded(
+                      child: Column(
+                        children: [
+                          Icon(
+                            Icons.login,
+                            color: checkIn != null
+                                ? Colors.green[600]
+                                : LegacyThemeColors.border(
+                                    context,
+                                    Colors.grey[400]!,
+                                  ),
+                            size: 20,
+                          ),
+                          const SizedBox(height: 8),
+                          Text(
+                            '上班打卡',
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: LegacyThemeColors.muted(
                                 context,
-                                Colors.grey[400]!,
+                                Colors.grey,
                               ),
-                        size: 20,
+                            ),
+                          ),
+                          const SizedBox(height: 4),
+                          Text(
+                            checkIn ?? '未打卡',
+                            style: TextStyle(
+                              fontSize: 18,
+                              fontWeight: FontWeight.bold,
+                              color: checkIn != null
+                                  ? Colors.green[700]
+                                  : LegacyThemeColors.border(
+                                      context,
+                                      Colors.grey[400]!,
+                                    ),
+                            ),
+                          ),
+                        ],
                       ),
-                      const SizedBox(height: 8),
-                      Text(
-                        '下班打卡',
-                        style: TextStyle(
-                          fontSize: 12,
-                          color: LegacyThemeColors.muted(context, Colors.grey),
-                        ),
+                    ),
+                    Container(
+                      width: 1,
+                      height: 50,
+                      color: LegacyThemeColors.border(
+                        context,
+                        Colors.grey[300]!,
                       ),
-                      const SizedBox(height: 4),
-                      Text(
-                        checkOut ?? '未打卡',
-                        style: TextStyle(
-                          fontSize: 18,
-                          fontWeight: FontWeight.bold,
-                          color: checkOut != null
-                              ? Colors.orange[700]
-                              : LegacyThemeColors.border(
-                                  context,
-                                  Colors.grey[400]!,
-                                ),
-                        ),
+                    ),
+                    Expanded(
+                      child: Column(
+                        children: [
+                          Icon(
+                            Icons.logout,
+                            color: checkOut != null
+                                ? Colors.orange[600]
+                                : LegacyThemeColors.border(
+                                    context,
+                                    Colors.grey[400]!,
+                                  ),
+                            size: 20,
+                          ),
+                          const SizedBox(height: 8),
+                          Text(
+                            '下班打卡',
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: LegacyThemeColors.muted(
+                                context,
+                                Colors.grey,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(height: 4),
+                          Text(
+                            checkOut ?? '未打卡',
+                            style: TextStyle(
+                              fontSize: 18,
+                              fontWeight: FontWeight.bold,
+                              color: checkOut != null
+                                  ? Colors.orange[700]
+                                  : LegacyThemeColors.border(
+                                      context,
+                                      Colors.grey[400]!,
+                                    ),
+                            ),
+                          ),
+                        ],
                       ),
-                    ],
-                  ),
+                    ),
+                  ],
                 ),
+                if (hasCorrection) ...[
+                  const SizedBox(height: 10),
+                  Text(
+                    '原始海康打卡：上班 ${_attendanceData?['checkInTime'] ?? '未打卡'} · '
+                    '下班 ${_attendanceData?['checkOutTime'] ?? '未打卡'}',
+                    style: TextStyle(
+                      fontSize: 11,
+                      color: LegacyThemeColors.muted(context, Colors.grey),
+                    ),
+                  ),
+                ],
               ],
             ),
           ),
         ),
-        // 仅今日显示实时工时信息
-        if (isToday) ...[
+        // 仅今日且有上班时间时显示实时工时信息
+        if (isToday && checkIn != null) ...[
           const SizedBox(height: 12),
           _buildRealtimeHoursInfo(checkIn, checkOut),
         ],
@@ -2113,10 +2337,19 @@ class DailyHoursScreenState extends State<DailyHoursScreen>
       children: [
         Expanded(
           child: HomeButtonIcon(
+            onPressed: _showDurationCorrectionDialog,
+            icon: Icons.edit_calendar_outlined,
+            label: '修改上班时长',
+            backgroundColor: Theme.of(context).colorScheme.primary,
+          ),
+        ),
+        const SizedBox(width: 10),
+        Expanded(
+          child: HomeButtonIcon(
             onPressed: _showEditDialog,
             icon: Icons.edit,
             label: '修改类型',
-            backgroundColor: Theme.of(context).colorScheme.primary,
+            backgroundColor: Theme.of(context).colorScheme.secondary,
           ),
         ),
       ],

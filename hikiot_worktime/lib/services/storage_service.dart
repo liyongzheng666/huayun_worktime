@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../core/constants/constants.dart';
+import '../models/attendance_anomaly.dart';
 import '../utils/date_helper.dart';
 import '../utils/decimal_hours.dart';
 
@@ -130,6 +131,70 @@ class StorageService {
     } catch (_) {
       await prefs.reload();
       rethrow;
+    }
+  }
+
+  /// 读取考勤异常检测配置（默认开启、自动中位数基准、偏晚阈值 60 分钟）。
+  Future<AttendanceAnomalySettings> loadAttendanceAnomalySettings() async {
+    final prefs = await SharedPreferences.getInstance();
+    final enabledRaw = prefs.get(StorageKeys.attendanceAnomalyEnabled);
+    final enabled = enabledRaw is bool ? enabledRaw : true;
+
+    final manualRaw = prefs.get(StorageKeys.attendanceBaselineManualStart);
+    String? manualStart;
+    if (manualRaw is String && manualRaw.trim().isNotEmpty) {
+      final trimmed = manualRaw.trim();
+      final parts = trimmed.split(':');
+      if (parts.length == 2) {
+        final hour = int.tryParse(parts[0]);
+        final minute = int.tryParse(parts[1]);
+        if (hour != null &&
+            minute != null &&
+            _isValidReminderTime(hour, minute)) {
+          manualStart = _formatReminderTime(hour, minute);
+        }
+      }
+    }
+
+    final thresholdRaw = prefs.get(StorageKeys.attendanceLateThresholdMinutes);
+    final threshold = thresholdRaw is int
+        ? thresholdRaw.clamp(15, 240)
+        : AppConstants.defaultLateThresholdMinutes;
+
+    return AttendanceAnomalySettings(
+      enabled: enabled,
+      manualBaselineStart: manualStart,
+      lateThresholdMinutes: threshold,
+    );
+  }
+
+  /// 保存考勤异常检测配置。
+  Future<void> saveAttendanceAnomalySettings(
+    AttendanceAnomalySettings settings,
+  ) async {
+    final prefs = await SharedPreferences.getInstance();
+    await _writeChangedPreference(
+      prefs,
+      StorageKeys.attendanceAnomalyEnabled,
+      settings.enabled,
+    );
+    final threshold = settings.lateThresholdMinutes.clamp(15, 240);
+    await _writeChangedPreference(
+      prefs,
+      StorageKeys.attendanceLateThresholdMinutes,
+      threshold,
+    );
+    final manual = settings.manualBaselineStart?.trim();
+    if (manual == null || manual.isEmpty) {
+      if (prefs.containsKey(StorageKeys.attendanceBaselineManualStart)) {
+        await prefs.remove(StorageKeys.attendanceBaselineManualStart);
+      }
+    } else {
+      await _writeChangedPreference(
+        prefs,
+        StorageKeys.attendanceBaselineManualStart,
+        manual,
+      );
     }
   }
 

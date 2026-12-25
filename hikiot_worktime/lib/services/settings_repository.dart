@@ -1,4 +1,5 @@
 import '../core/constants/constants.dart';
+import '../models/attendance_anomaly.dart';
 import '../utils/work_time_calculator.dart';
 import 'storage_service.dart';
 
@@ -13,6 +14,7 @@ class SettingsSnapshot {
     required this.reminderSettings,
     required this.extendedTargetRange,
     required this.debugToolsEnabled,
+    this.anomalySettings = const AttendanceAnomalySettings(),
     this.userName,
     this.teamNo,
     this.teamName,
@@ -30,6 +32,7 @@ class SettingsSnapshot {
   final ReminderSettings reminderSettings;
   final bool extendedTargetRange;
   final bool debugToolsEnabled;
+  final AttendanceAnomalySettings anomalySettings;
   final String? userName;
   final String? teamNo;
   final String? teamName;
@@ -64,6 +67,7 @@ class SettingsRepository {
       reminderSettings: reminderSettings,
       extendedTargetRange: await _storage.loadExtendedTargetRange(),
       debugToolsEnabled: await _storage.loadDebugToolsEnabled(),
+      anomalySettings: await _storage.loadAttendanceAnomalySettings(),
       userName: await _storage.loadUserName(),
       teamNo: await _storage.loadTeamNo(),
       teamName: await _storage.loadTeamName(),
@@ -113,6 +117,12 @@ class SettingsRepository {
 
   Future<void> saveDebugToolsEnabled(bool enabled) {
     return _storage.saveDebugToolsEnabled(enabled);
+  }
+
+  Future<void> saveAttendanceAnomalySettings(
+    AttendanceAnomalySettings settings,
+  ) {
+    return _storage.saveAttendanceAnomalySettings(settings);
   }
 
   Future<String?> loadToken() {

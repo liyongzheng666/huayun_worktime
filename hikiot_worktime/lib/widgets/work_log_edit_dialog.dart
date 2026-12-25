@@ -26,18 +26,26 @@ class WorkLogEditDialog {
   static Future<WorkLogEditOutcome?> show({
     required BuildContext context,
     required BossWorkLogRecord record,
+    double? initialHoursOverride,
   }) {
     return showDialog<WorkLogEditOutcome>(
       context: context,
-      builder: (_) => _WorkLogEditDialogBody(record: record),
+      builder: (_) => _WorkLogEditDialogBody(
+        record: record,
+        initialHoursOverride: initialHoursOverride,
+      ),
     );
   }
 }
 
 class _WorkLogEditDialogBody extends StatefulWidget {
-  const _WorkLogEditDialogBody({required this.record});
+  const _WorkLogEditDialogBody({
+    required this.record,
+    this.initialHoursOverride,
+  });
 
   final BossWorkLogRecord record;
+  final double? initialHoursOverride;
 
   @override
   State<_WorkLogEditDialogBody> createState() => _WorkLogEditDialogBodyState();
@@ -54,10 +62,11 @@ class _WorkLogEditDialogBodyState extends State<_WorkLogEditDialogBody> {
     final record = widget.record;
     _titleController = TextEditingController(text: record.title);
     _contentController = TextEditingController(text: record.content);
+    final initialHours = widget.initialHoursOverride ?? record.hours;
     _hoursController = TextEditingController(
-      text: record.hours == null
+      text: initialHours == null
           ? ''
-          : WorkTimeCalculator.formatHours(record.hours!),
+          : WorkTimeCalculator.formatHours(initialHours),
     );
   }
 
@@ -132,6 +141,18 @@ class _WorkLogEditDialogBodyState extends State<_WorkLogEditDialogBody> {
               ),
               onChanged: (_) => setState(() {}),
             ),
+            if (widget.initialHoursOverride != null) ...[
+              const SizedBox(height: 6),
+              Text(
+                '已按本地纠正工时 ${WorkTimeCalculator.formatHours(widget.initialHoursOverride!)} 小时预填'
+                '${record.hours == null ? '' : '（BOSS 原填 ${WorkTimeCalculator.formatHours(record.hours!)} 小时）'}，'
+                '请核对或按需微调为 0.1 小时刻度后保存。',
+                style: TextStyle(
+                  fontSize: 11,
+                  color: Theme.of(context).colorScheme.primary,
+                ),
+              ),
+            ],
             const SizedBox(height: 8),
             Text(
               '保存会修改 BOSS 中原来的记录，不会新增日志。',

@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import '../models/attendance_anomaly.dart';
 import '../models/monthly_report_balance.dart';
 import '../services/monthly_report_balance_service.dart';
 import '../utils/date_helper.dart';
@@ -13,11 +14,15 @@ class MonthlyReportBalanceDialog {
     required BuildContext context,
     required MonthlyReportSnapshot snapshot,
     String? selectedDate,
+    Future<void> Function(AttendanceAnomaly anomaly)? onCorrectAnomaly,
+    Future<void> Function(AttendanceAnomaly anomaly)? onDismissAnomaly,
   }) => showDialog<int>(
     context: context,
     builder: (context) => _MonthlyReportBalanceDialogBody(
       snapshot: snapshot,
       selectedDate: selectedDate,
+      onCorrectAnomaly: onCorrectAnomaly,
+      onDismissAnomaly: onDismissAnomaly,
     ),
   );
 }
@@ -26,10 +31,14 @@ class _MonthlyReportBalanceDialogBody extends StatelessWidget {
   const _MonthlyReportBalanceDialogBody({
     required this.snapshot,
     this.selectedDate,
+    this.onCorrectAnomaly,
+    this.onDismissAnomaly,
   });
 
   final MonthlyReportSnapshot snapshot;
   final String? selectedDate;
+  final Future<void> Function(AttendanceAnomaly anomaly)? onCorrectAnomaly;
+  final Future<void> Function(AttendanceAnomaly anomaly)? onDismissAnomaly;
 
   @override
   Widget build(BuildContext context) {
@@ -62,12 +71,68 @@ class _MonthlyReportBalanceDialogBody extends StatelessWidget {
               const SizedBox(height: 12),
               const Text('已填日报的多报、少报计入待填预算，未填日期按 0.10 小时分配。'),
               const SizedBox(height: 12),
-              if (!ready)
+              if (!ready) ...[
                 _notice(
                   context,
                   snapshot.unavailableReason ?? '月度数据尚未确认，请同步考勤与华天工时后再生成建议。',
-                )
-              else ...[
+                ),
+                if (snapshot.unhandledAnomalies.isNotEmpty) ...[
+                  const SizedBox(height: 8),
+                  for (final anomaly in snapshot.unhandledAnomalies)
+                    Container(
+                      key: ValueKey('balance-anomaly-${anomaly.dateStr}'),
+                      width: double.infinity,
+                      margin: const EdgeInsets.only(bottom: 8),
+                      padding: const EdgeInsets.all(10),
+                      decoration: BoxDecoration(
+                        border: Border.all(
+                          color: Theme.of(context).colorScheme.outlineVariant,
+                        ),
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            '${anomaly.dateStr} · ${anomaly.headline}',
+                            style: Theme.of(context).textTheme.titleSmall,
+                          ),
+                          const SizedBox(height: 4),
+                          Text(
+                            anomaly.detail,
+                            style: Theme.of(context).textTheme.bodySmall,
+                          ),
+                          if (onCorrectAnomaly != null ||
+                              onDismissAnomaly != null) ...[
+                            const SizedBox(height: 6),
+                            Wrap(
+                              spacing: 8,
+                              runSpacing: 4,
+                              children: [
+                                if (onCorrectAnomaly != null)
+                                  FilledButton.tonal(
+                                    onPressed: () async {
+                                      Navigator.pop(context);
+                                      await onCorrectAnomaly!(anomaly);
+                                    },
+                                    child: const Text('去纠正工时'),
+                                  ),
+                                if (onDismissAnomaly != null)
+                                  TextButton(
+                                    onPressed: () async {
+                                      Navigator.pop(context);
+                                      await onDismissAnomaly!(anomaly);
+                                    },
+                                    child: const Text('确认如实记录'),
+                                  ),
+                              ],
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
+                ],
+              ] else ...[
                 _total('实际工作总工时', plan.actualTotal),
                 _total('已填报总工时', plan.reportedTotal),
                 _total('未填日期可分配工时', plan.remainingTotal),

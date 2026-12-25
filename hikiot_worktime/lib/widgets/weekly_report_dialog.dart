@@ -1,6 +1,7 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
+import '../models/attendance_anomaly.dart';
 import '../models/monthly_report_balance.dart';
 import '../services/weekly_report_plan_service.dart';
 import '../services/weekly_report_submit_service.dart';
@@ -25,6 +26,86 @@ class WeeklyReportDialog {
           ],
         ),
       );
+
+  /// 批量填本周被未处理问题日期拦截时，列出明细并支持原地纠正或确认。
+  static Future<void> showBlockedAnomalies({
+    required BuildContext context,
+    required String message,
+    required List<AttendanceAnomaly> anomalies,
+    required Future<void> Function(AttendanceAnomaly anomaly) onCorrect,
+    required Future<void> Function(AttendanceAnomaly anomaly) onDismiss,
+  }) => showDialog<void>(
+    context: context,
+    builder: (dialogContext) => AlertDialog(
+      title: const Text('请先核对考勤问题日期'),
+      scrollable: true,
+      content: SizedBox(
+        width: 420,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(message),
+            const SizedBox(height: 12),
+            for (final anomaly in anomalies)
+              Container(
+                key: ValueKey('weekly-anomaly-${anomaly.dateStr}'),
+                width: double.infinity,
+                margin: const EdgeInsets.only(bottom: 8),
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  border: Border.all(
+                    color: Theme.of(dialogContext).colorScheme.outlineVariant,
+                  ),
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '${anomaly.dateStr} · ${anomaly.headline}',
+                      style: Theme.of(dialogContext).textTheme.titleSmall,
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      anomaly.detail,
+                      style: Theme.of(dialogContext).textTheme.bodySmall,
+                    ),
+                    const SizedBox(height: 6),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 4,
+                      children: [
+                        FilledButton.tonal(
+                          onPressed: () async {
+                            Navigator.pop(dialogContext);
+                            await onCorrect(anomaly);
+                          },
+                          child: const Text('去纠正工时'),
+                        ),
+                        TextButton(
+                          onPressed: () async {
+                            Navigator.pop(dialogContext);
+                            await onDismiss(anomaly);
+                          },
+                          child: const Text('确认如实记录'),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(dialogContext),
+          child: const Text('稍后处理'),
+        ),
+      ],
+    ),
+  );
 
   static Future<T> runWithProgress<T>(
     BuildContext context,

@@ -1,21 +1,38 @@
+import '../models/attendance_anomaly.dart';
+import '../utils/attendance_anomaly_detector.dart';
 import '../utils/calendar_mark_merge.dart';
 import '../utils/date_helper.dart';
 import '../utils/smart_day_type_helper.dart';
 import '../utils/work_log_csv_parser.dart';
+import 'attendance_baseline_service.dart';
 import 'daily_attendance_repository.dart';
 import 'storage_service.dart';
 
 /// 当日实际工时来源，抽成回调便于测试注入。
 typedef WorkHoursLoader = Future<WorkLogHours> Function(DateTime date);
 
-/// 某一天的实际打卡工时
+/// 某一天的实际打卡工时（已叠加用户手工纠正层）
 class WorkLogHours {
-  const WorkLogHours({this.hours, this.checkIn, this.checkOut});
+  const WorkLogHours({
+    this.hours,
+    this.checkIn,
+    this.checkOut,
+    this.hasManualCorrection = false,
+    this.rawCheckIn,
+    this.rawCheckOut,
+    this.rawHours,
+  });
 
-  /// 当日工时，null 表示没有取到打卡数据
+  /// 当日生效工时，null 表示没有取到打卡数据
   final double? hours;
   final String? checkIn;
   final String? checkOut;
+
+  /// 是否已经由用户手工纠正过工时或上下班时间
+  final bool hasManualCorrection;
+  final String? rawCheckIn;
+  final String? rawCheckOut;
+  final double? rawHours;
 
   bool get hasData => hours != null;
 }
@@ -60,6 +77,8 @@ class WorkLogDaySummary {
     this.hours,
     this.bossHours,
     this.bossSynced = false,
+    this.anomaly,
+    this.hasManualCorrection = false,
   });
 
   final DateTime date;
@@ -87,7 +106,14 @@ class WorkLogDaySummary {
   /// 不能据此判定未提交——否则从没同步过的月份会整片标成欠账。
   final bool bossSynced;
 
+  /// 当日考勤异常（null 表示正常或已纠正/已消标）。
+  final AttendanceAnomaly? anomaly;
+
+  /// 当日是否已由用户手工纠正工时。
+  final bool hasManualCorrection;
+
   bool get hasHours => hours != null && hours! > 0;
+  bool get hasAnomaly => anomaly != null;
 
   /// 是否确实已提交到 BOSS。
   bool get isSubmitted => bossSynced && bossHours != null && bossHours! > 0;
@@ -189,21 +215,30 @@ class WorkLogRepository {
         row = CalendarMarkMerge.applyMark(row ?? const {}, mark);
       }
       if (row != null) {
-        final cachedHours = (row['hours'] as num?)?.toDouble();
-        // 月度缓存里打卡时刻键名是 checkIn / checkOut，与日接口的 checkInTime / checkOutTime 区分。
-        final checkIn = row['checkIn'] as String?;
-        final checkOut = row['checkOut'] as String?;
+        final hasCorrection = CalendarMarkMerge.hasManualCorrection(row);
+        final effHours = CalendarMarkMerge.effectiveHours(row);
+        final effCheckIn = CalendarMarkMerge.effectiveCheckIn(row);
+        final effCheckOut = CalendarMarkMerge.effectiveCheckOut(row);
+        final rawCheckIn = CalendarMarkMerge.normalizePunch(row['checkIn']);
+        final rawCheckOut = CalendarMarkMerge.normalizePunch(row['checkOut']);
+        final rawHours = (row['apiHours'] as num?)?.toDouble();
         final isManual = row['isManual'] == true;
         final status = SmartDayTypeHelper.parseDataSourceStatus(
           row[SmartDayTypeHelper.dataSourceStatusKey],
         );
         final confirmed =
-            isManual || status == DayDataSourceStatus.apiConfirmed;
-        if (confirmed || cachedHours != null) {
+            isManual ||
+            hasCorrection ||
+            status == DayDataSourceStatus.apiConfirmed;
+        if (confirmed || row['hours'] != null) {
           hours = WorkLogHours(
-            hours: cachedHours,
-            checkIn: checkIn,
-            checkOut: checkOut,
+            hours: effHours,
+            checkIn: effCheckIn,
+            checkOut: effCheckOut,
+            hasManualCorrection: hasCorrection,
+            rawCheckIn: rawCheckIn,
+            rawCheckOut: rawCheckOut,
+            rawHours: rawHours,
           );
         }
         final today = DateHelper.getWorkDate();
@@ -260,6 +295,9 @@ class WorkLogRepository {
     final marks = teamNo == null
         ? null
         : await _storage.loadCalendarMarks(teamNo);
+    final anomalyContext = await AttendanceBaselineService(
+      storage: _storage,
+    ).loadContext(teamNo: teamNo, referenceDate: now);
 
     // BOSS 已填报工时按月存放；同月快照只反序列化一次，避免循环内 7 次重复解码。
     final bossSnapshots = <String, BossMonthSnapshot>{};
@@ -302,15 +340,26 @@ class WorkLogRepository {
       if (mark != null) {
         row = CalendarMarkMerge.applyMark(row ?? const {}, mark);
       }
+      final anomaly = row == null
+          ? null
+          : AttendanceAnomalyDetector.detectDay(
+              dateStr: dateStr,
+              dayData: row,
+              baseline: anomalyContext.baseline,
+              settings: anomalyContext.settings,
+              now: now,
+            );
 
       result.add(
         WorkLogDaySummary(
           date: date,
           dateStr: dateStr,
           hasEntry: entries.containsKey(dateStr),
-          hours: (row?['hours'] as num?)?.toDouble(),
+          hours: row == null ? null : CalendarMarkMerge.effectiveHours(row),
           bossHours: owned ? boss.hours[dateStr] : null,
           bossSynced: owned && boss.confirmedDates.contains(dateStr),
+          anomaly: anomaly,
+          hasManualCorrection: CalendarMarkMerge.hasManualCorrection(row),
         ),
       );
     }
@@ -327,6 +376,8 @@ class WorkLogRepository {
             hours: day.hours,
             bossHours: null,
             bossSynced: false,
+            anomaly: day.anomaly,
+            hasManualCorrection: day.hasManualCorrection,
           ),
       ];
     }
@@ -366,28 +417,34 @@ class WorkLogRepository {
         final monthKey = DateHelper.formatMonth(date);
         final monthlyData = await storage.loadMonthlyData(teamNo, monthKey);
         final row = monthlyData?[dateStr];
-        final hasRealPunch =
-            (mapped.checkIn != null &&
-                mapped.checkIn!.isNotEmpty &&
-                mapped.checkIn != '-') ||
-            (mapped.hours != null && mapped.hours! > 0);
+        final rawIn = CalendarMarkMerge.normalizePunch(
+          attendanceData['checkInTime'],
+        );
+        final rawOut = CalendarMarkMerge.normalizePunch(
+          attendanceData['checkOutTime'],
+        );
+        final rawHours = (attendanceData['hours'] as num?)?.toDouble() ?? 0.0;
+        final hasRealPunch = rawIn != null || rawOut != null || rawHours > 0;
         if (monthlyData != null &&
             row != null &&
             row['isManual'] != true &&
+            !CalendarMarkMerge.isFullyCorrected(row) &&
             (hasRealPunch ||
                 !SmartDayTypeHelper.isFinalizedHistoryRow(
                   row,
                   dateStr: dateStr,
                   todayStr: todayStr,
                 ))) {
+          final marks = await storage.loadCalendarMarks(teamNo);
+          final savedMark = marks[dateStr];
           final updatedMonth = monthlyData.map(
             (k, v) => MapEntry(k, Map<String, dynamic>.from(v)),
           );
           final targetRow = updatedMonth[dateStr]!;
-          targetRow['hours'] = mapped.hours ?? 0.0;
-          targetRow['apiHours'] = mapped.hours ?? 0.0;
-          targetRow['checkIn'] = mapped.checkIn;
-          targetRow['checkOut'] = mapped.checkOut;
+          targetRow['hours'] = rawHours;
+          targetRow['apiHours'] = rawHours;
+          targetRow['checkIn'] = rawIn;
+          targetRow['checkOut'] = rawOut;
           if (result.dayData['type'] is String) {
             targetRow['type'] = result.dayData['type'];
           }
@@ -396,6 +453,12 @@ class WorkLogRepository {
             dateStr: dateStr,
             todayStr: todayStr,
           );
+          if (savedMark != null) {
+            updatedMonth[dateStr] = CalendarMarkMerge.applyMark(
+              targetRow,
+              savedMark,
+            );
+          }
           await storage.saveMonthlyData(teamNo, monthKey, updatedMonth);
         }
       }
@@ -422,10 +485,38 @@ class WorkLogRepository {
     required Map<String, dynamic> dayData,
     Map<String, dynamic>? attendanceData,
   }) {
+    final hasCorrection = CalendarMarkMerge.hasManualCorrection(dayData);
+    final rawCheckIn =
+        CalendarMarkMerge.normalizePunch(attendanceData?['checkInTime']) ??
+        CalendarMarkMerge.normalizePunch(dayData['checkIn']);
+    final rawCheckOut =
+        CalendarMarkMerge.normalizePunch(attendanceData?['checkOutTime']) ??
+        CalendarMarkMerge.normalizePunch(dayData['checkOut']);
+    final rawHours =
+        (attendanceData?['hours'] as num?)?.toDouble() ??
+        (dayData['apiHours'] as num?)?.toDouble();
+    final hasKnownHours =
+        hasCorrection || dayData['hours'] is num || attendanceData != null;
+
     return WorkLogHours(
-      hours: (dayData['hours'] as num?)?.toDouble(),
-      checkIn: attendanceData?['checkInTime'] as String?,
-      checkOut: attendanceData?['checkOutTime'] as String?,
+      hours: hasKnownHours
+          ? CalendarMarkMerge.effectiveHours(
+              dayData,
+              attendanceData: attendanceData,
+            )
+          : null,
+      checkIn: CalendarMarkMerge.effectiveCheckIn(
+        dayData,
+        attendanceData: attendanceData,
+      ),
+      checkOut: CalendarMarkMerge.effectiveCheckOut(
+        dayData,
+        attendanceData: attendanceData,
+      ),
+      hasManualCorrection: hasCorrection,
+      rawCheckIn: rawCheckIn,
+      rawCheckOut: rawCheckOut,
+      rawHours: rawHours,
     );
   }
 }

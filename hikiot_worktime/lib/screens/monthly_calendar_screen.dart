@@ -7,14 +7,20 @@ import 'package:intl/intl.dart';
 import '../core/theme/legacy_theme_colors.dart';
 import '../core/constants/constants.dart';
 import '../core/theme/theme.dart';
+import '../models/attendance_anomaly.dart';
 import '../models/boss_report_status.dart';
+import '../services/attendance_baseline_service.dart';
 import '../services/hikiot_api_client.dart';
 import '../services/monthly_attendance_repository.dart';
 import '../services/storage_service.dart';
 import '../services/team_context_service.dart';
 import '../services/token_expired_service.dart';
+import '../utils/attendance_anomaly_detector.dart';
+import '../utils/calendar_mark_merge.dart';
 import '../utils/work_time_calculator.dart';
 import '../utils/decimal_hours.dart';
+import '../widgets/attendance_anomaly_banner.dart';
+import '../widgets/attendance_correction_dialog.dart';
 import '../widgets/collapsed_target_goal.dart';
 import '../utils/haptic_utils.dart';
 import '../utils/date_helper.dart';
@@ -36,6 +42,12 @@ class MonthlyCalendarScreen extends StatefulWidget {
   final bool isActive;
   final HikiotApiClient? apiClient;
   final BossHoursAutoRefreshService? bossAutoRefresh;
+  final Future<void> Function(
+    DateTime date, {
+    double? suggestedHours,
+    bool openWeb,
+  })?
+  onOpenWorkLogAlignment;
 
   const MonthlyCalendarScreen({
     super.key,
@@ -44,6 +56,7 @@ class MonthlyCalendarScreen extends StatefulWidget {
     this.isActive = true,
     this.apiClient,
     this.bossAutoRefresh,
+    this.onOpenWorkLogAlignment,
   });
 
   @override
@@ -56,6 +69,10 @@ class MonthlyCalendarScreenState extends State<MonthlyCalendarScreen> {
   late final BossHoursAutoRefreshService _bossAutoRefresh;
   late final TeamContextService _teamContextService;
   late final MonthlyAttendanceRepository _monthlyRepository;
+  late final AttendanceBaselineService _baselineService;
+  AttendanceAnomalyContext? _anomalyContext;
+  Map<String, AttendanceAnomaly> _monthlyAnomalies = {};
+  int _anomalySeq = 0;
   bool _isLoading = true;
   String? _syncStage;
   bool _isUserContextReady = false;
@@ -136,6 +153,7 @@ class MonthlyCalendarScreenState extends State<MonthlyCalendarScreen> {
       loadMonthlyAttendance: _apiClient.getMonthlyAttendance,
       loadDailyAttendance: _apiClient.getDailyAttendance,
     );
+    _baselineService = AttendanceBaselineService(storage: _storage);
     _loadPinnedTarget();
     if (widget.autoInitialize) {
       _initializeUser();
@@ -323,6 +341,37 @@ class MonthlyCalendarScreenState extends State<MonthlyCalendarScreen> {
     }
   }
 
+  /// 依据当前月度缓存与近期历史打卡重新计算本月问题日期（0 次网络请求）。
+  Future<void> _refreshMonthlyAnomalies() async {
+    final seq = ++_anomalySeq;
+    final teamNo = _teamNo;
+    final monthData = _monthlyData;
+    if (teamNo == null || monthData.isEmpty) {
+      if (mounted && _monthlyAnomalies.isNotEmpty) {
+        setState(() => _monthlyAnomalies = {});
+      }
+      return;
+    }
+    try {
+      final context = await _baselineService.loadContext(
+        teamNo: teamNo,
+        extraMonthRows: monthData,
+      );
+      if (!mounted || seq != _anomalySeq) return;
+      final anomalies = AttendanceAnomalyDetector.detectMonth(
+        monthlyData: _monthlyData,
+        baseline: context.baseline,
+        settings: context.settings,
+      );
+      setState(() {
+        _anomalyContext = context;
+        _monthlyAnomalies = anomalies;
+      });
+    } catch (_) {
+      // 异常检测失败不影响月度日历基础展示。
+    }
+  }
+
   /// 刷新今日数据（从API获取最新考勤）
   Future<void> refreshTodayData() async {
     if (_isLoading || _personNo == null || _teamNo == null) return;
@@ -341,6 +390,7 @@ class MonthlyCalendarScreenState extends State<MonthlyCalendarScreen> {
           _monthlyData = result.monthlyData;
           _holidayPlan = result.holidayPlan;
         });
+        unawaited(_refreshMonthlyAnomalies());
       }
     } catch (e) {
       // 刷新今日数据失败
@@ -373,6 +423,7 @@ class MonthlyCalendarScreenState extends State<MonthlyCalendarScreen> {
           _monthlyData = result.monthlyData;
           _holidayPlan = result.holidayPlan;
         });
+        unawaited(_refreshMonthlyAnomalies());
       }
     } catch (e) {
       debugPrint('月度同步每日确认快照失败: $e');
@@ -404,6 +455,7 @@ class MonthlyCalendarScreenState extends State<MonthlyCalendarScreen> {
           _monthlyData = result.monthlyData;
           _holidayPlan = result.holidayPlan;
         });
+        unawaited(_refreshMonthlyAnomalies());
       }
     } catch (e) {
       // 跨页同步失败不阻断页面切换，用户仍可在月度页手动刷新。
@@ -449,6 +501,7 @@ class MonthlyCalendarScreenState extends State<MonthlyCalendarScreen> {
       _monthlyData = result.monthlyData;
       _holidayPlan = result.holidayPlan;
     });
+    unawaited(_refreshMonthlyAnomalies());
   }
 
   /// 缓存过期时在后台刷新当前月 BOSS 工时；无登录态或网络失败时保持静默。
@@ -501,6 +554,7 @@ class MonthlyCalendarScreenState extends State<MonthlyCalendarScreen> {
         }
         _isLoading = false;
       });
+      unawaited(_refreshMonthlyAnomalies());
 
       if (refreshCached &&
           result.source == MonthlyAttendanceLoadSource.persistentCache) {
@@ -525,6 +579,7 @@ class MonthlyCalendarScreenState extends State<MonthlyCalendarScreen> {
                 _monthlyData = updateResult.monthlyData;
                 _holidayPlan = updateResult.holidayPlan;
               });
+              unawaited(_refreshMonthlyAnomalies());
             });
       }
       return result.source;
@@ -582,6 +637,7 @@ class MonthlyCalendarScreenState extends State<MonthlyCalendarScreen> {
         _holidayPlan = result.holidayPlan;
         if (forceAll) _syncStage = '考勤已更新，正在同步华天已填工时…';
       });
+      unawaited(_refreshMonthlyAnomalies());
       // 两阶段共用同一个忙碌状态，认证提示也不允许再启动一轮全量同步。
       if (forceAll && !await _syncBossHours(month: targetMonth)) return;
       if (mounted && isCurrent()) {
@@ -721,6 +777,7 @@ class MonthlyCalendarScreenState extends State<MonthlyCalendarScreen> {
       _monthlyData = result.monthlyData;
       _holidayPlan = result.holidayPlan;
     });
+    unawaited(_refreshMonthlyAnomalies());
   }
 
   /// 选择月份
@@ -1211,8 +1268,34 @@ class MonthlyCalendarScreenState extends State<MonthlyCalendarScreen> {
                     color: Theme.of(context).colorScheme.onSurface,
                   ),
                 ),
+                if (_monthlyAnomalies.isNotEmpty)
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 3,
+                    ),
+                    decoration: BoxDecoration(
+                      color: AppColors.warningLight,
+                      borderRadius: BorderRadius.circular(99),
+                      border: Border.all(
+                        color: AppColors.warning.withValues(alpha: 0.7),
+                      ),
+                    ),
+                    child: Text(
+                      '${_monthlyAnomalies.length} 天待核对',
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w700,
+                        color: AppColors.warningDark,
+                      ),
+                    ),
+                  ),
               ],
             ),
+            if (_monthlyAnomalies.isNotEmpty) ...[
+              const SizedBox(height: 10),
+              _buildMonthlyAnomalySummary(),
+            ],
             const SizedBox(height: 12),
             // 星期标题
             Row(
@@ -1315,6 +1398,89 @@ class MonthlyCalendarScreenState extends State<MonthlyCalendarScreen> {
     );
   }
 
+  /// 本月问题日期汇总条，点击日期胶囊直达单日纠偏弹窗。
+  Widget _buildMonthlyAnomalySummary() {
+    final items = _monthlyAnomalies.values.toList();
+    return Container(
+      key: const ValueKey('monthly-anomaly-summary'),
+      width: double.infinity,
+      padding: const EdgeInsets.all(10),
+      decoration: BoxDecoration(
+        color: LegacyThemeColors.panel(context, AppColors.warningLight),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: AppColors.warning.withValues(alpha: 0.65)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(
+                Icons.warning_amber_rounded,
+                size: 16,
+                color: AppColors.warningDark,
+              ),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  '检测到 ${items.length} 个考勤问题日期，点击可直接纠正工时或确认如实记录：',
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w600,
+                    color: AppColors.warningDark,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            children: items.map((anomaly) {
+              final dayLabel = anomaly.dateStr.substring(5);
+              return InkWell(
+                key: ValueKey('monthly-anomaly-chip-${anomaly.dateStr}'),
+                borderRadius: BorderRadius.circular(99),
+                onTap: () {
+                  HapticUtils.selectionClick();
+                  _showDetailedDayDialog(anomaly.dateStr);
+                },
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 9,
+                    vertical: 4,
+                  ),
+                  decoration: BoxDecoration(
+                    color: anomaly.isMissingPunch
+                        ? AppColors.error.withValues(alpha: 0.12)
+                        : AppColors.warning.withValues(alpha: 0.18),
+                    borderRadius: BorderRadius.circular(99),
+                    border: Border.all(
+                      color: anomaly.isMissingPunch
+                          ? AppColors.error.withValues(alpha: 0.55)
+                          : AppColors.warning.withValues(alpha: 0.7),
+                    ),
+                  ),
+                  child: Text(
+                    '$dayLabel ${anomaly.shortReason}',
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w600,
+                      color: anomaly.isMissingPunch
+                          ? AppColors.error
+                          : AppColors.warningDark,
+                    ),
+                  ),
+                ),
+              );
+            }).toList(),
+          ),
+        ],
+      ),
+    );
+  }
+
   /// 单个日期单元格
   Widget _buildDayCell(
     int day,
@@ -1329,7 +1495,10 @@ class MonthlyCalendarScreenState extends State<MonthlyCalendarScreen> {
     ).format(DateTime(_selectedMonth.year, _selectedMonth.month, day));
     final dayData = _monthlyData[dateStr];
     final dayType = dayData?['type'] ?? AppConstants.typeWorkday;
-    final isManual = dayData?['isManual'] ?? false;
+    final isManual =
+        (dayData?['isManual'] == true) ||
+        CalendarMarkMerge.hasManualCorrection(dayData);
+    final anomaly = _monthlyAnomalies[dateStr];
 
     // 根据类型选择背景颜色。
     // 用 shade 而非原色：原色饱和度过高，整月铺满时刺眼且压不住格子内的文字。
@@ -1371,11 +1540,19 @@ class MonthlyCalendarScreenState extends State<MonthlyCalendarScreen> {
         ? LegacyThemeColors.text(context, Colors.grey.shade800)
         : Colors.white;
 
+    final anomalyBorderColor = anomaly == null
+        ? null
+        : (anomaly.isMissingPunch
+              ? const Color(0xFFD32F2F)
+              : const Color(0xFFE65100));
+
     return Container(
       decoration: BoxDecoration(
         color: bgColor.withValues(alpha: opacity),
-        // 今天用加粗描边强调；其余格子只留极淡的边，避免整屏被网格线切碎
-        border: isToday
+        // 问题日期用醒目警告描边；今天用加粗橙色描边；其余格子只留极淡的边
+        border: anomalyBorderColor != null
+            ? Border.all(color: anomalyBorderColor, width: 2)
+            : isToday
             ? Border.all(color: Colors.orange.shade800, width: 2)
             : Border.all(color: Colors.black.withValues(alpha: 0.06), width: 1),
         borderRadius: BorderRadius.circular(10),
@@ -1407,8 +1584,32 @@ class MonthlyCalendarScreenState extends State<MonthlyCalendarScreen> {
                 ],
               ),
             ),
-            // 手动标记移到右上角：原先跟在日期后面，会把日期挤得不居中，
-            // 有标记和没标记的格子看起来像没对齐。
+            // 问题日期左上角醒目 ! 角标，与右上角手动点和底部 BOSS 细条视觉分区
+            if (anomaly != null)
+              Positioned(
+                key: ValueKey('calendar-anomaly-badge-$dateStr'),
+                top: 2,
+                left: 2,
+                child: Container(
+                  width: 13,
+                  height: 13,
+                  decoration: BoxDecoration(
+                    color: anomalyBorderColor,
+                    shape: BoxShape.circle,
+                  ),
+                  alignment: Alignment.center,
+                  child: const Text(
+                    '!',
+                    style: TextStyle(
+                      fontSize: 9,
+                      height: 1.0,
+                      fontWeight: FontWeight.w900,
+                      color: Colors.white,
+                    ),
+                  ),
+                ),
+              ),
+            // 手动标记/纠正移到右上角
             if (isManual)
               Positioned(
                 top: 3,
@@ -1732,20 +1933,48 @@ class MonthlyCalendarScreenState extends State<MonthlyCalendarScreen> {
       builder: (context) {
         return StatefulBuilder(
           builder: (context, setDialogState) {
-            final checkIn = dayData['checkIn'] as String?;
-            final checkOut = dayData['checkOut'] as String?;
-            final hours = (dayData['hours'] as num?)?.toDouble() ?? 0.0;
-            final hasCrossDayPunch = dayData['hasCrossDayPunch'] == true;
+            final currentRow = _monthlyData[dateStr] ?? dayData;
+            final rawCheckIn = currentRow['checkIn'] as String?;
+            final rawCheckOut = currentRow['checkOut'] as String?;
+            final checkIn = CalendarMarkMerge.effectiveCheckIn(currentRow);
+            final checkOut = CalendarMarkMerge.effectiveCheckOut(currentRow);
+            final hours = CalendarMarkMerge.effectiveHours(currentRow);
+            final hasCorrection = CalendarMarkMerge.hasManualCorrection(
+              currentRow,
+            );
+            final anomaly = _monthlyAnomalies[dateStr];
+            final hasCrossDayPunch = currentRow['hasCrossDayPunch'] == true;
 
             return AlertDialog(
-              title: Text('${dateStr.substring(5)} - $currentType'),
+              title: Text(
+                '${dateStr.substring(5)} - $currentType'
+                '${hasCorrection ? ' · 已纠正' : ''}',
+              ),
               content: SingleChildScrollView(
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    // 显示打卡时间（如果有工时）
-                    if (hours > 0 && (checkIn != null || checkOut != null)) ...[
+                    if (anomaly != null) ...[
+                      AttendanceAnomalyBanner(
+                        anomaly: anomaly,
+                        compact: true,
+                        onCorrectDuration: () async {
+                          Navigator.of(context).pop();
+                          await _openDurationCorrection(dateStr);
+                        },
+                        onDismissAnomaly: () async {
+                          Navigator.of(context).pop();
+                          await _dismissDayAnomaly(dateStr);
+                        },
+                      ),
+                      const SizedBox(height: 14),
+                    ],
+                    // 显示打卡时间（只要有任一打卡或已纠正工时均展示，不再因单边缺卡隐藏）
+                    if (hours > 0 ||
+                        checkIn != null ||
+                        checkOut != null ||
+                        hasCorrection) ...[
                       Container(
                         padding: const EdgeInsets.all(12),
                         decoration: BoxDecoration(
@@ -1761,123 +1990,160 @@ class MonthlyCalendarScreenState extends State<MonthlyCalendarScreen> {
                             ),
                           ),
                         ),
-                        child: Row(
-                          mainAxisAlignment: MainAxisAlignment.spaceAround,
+                        child: Column(
                           children: [
-                            Column(
+                            Row(
+                              mainAxisAlignment: MainAxisAlignment.spaceAround,
                               children: [
-                                Icon(
-                                  Icons.login,
-                                  color: Colors.green[600],
-                                  size: 18,
-                                ),
-                                const SizedBox(height: 4),
-                                Text(
-                                  '上班',
-                                  style: TextStyle(
-                                    fontSize: 11,
-                                    color: LegacyThemeColors.muted(
-                                      context,
-                                      Colors.grey,
+                                Column(
+                                  children: [
+                                    Icon(
+                                      Icons.login,
+                                      color: Colors.green[600],
+                                      size: 18,
                                     ),
+                                    const SizedBox(height: 4),
+                                    Text(
+                                      '上班',
+                                      style: TextStyle(
+                                        fontSize: 11,
+                                        color: LegacyThemeColors.muted(
+                                          context,
+                                          Colors.grey,
+                                        ),
+                                      ),
+                                    ),
+                                    Text(
+                                      checkIn ?? '--:--',
+                                      style: TextStyle(
+                                        fontSize: 16,
+                                        fontWeight: FontWeight.bold,
+                                        color: checkIn != null
+                                            ? Colors.green[700]
+                                            : LegacyThemeColors.muted(
+                                                context,
+                                                Colors.grey,
+                                              ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                                Container(
+                                  width: 1,
+                                  height: 40,
+                                  color: LegacyThemeColors.border(
+                                    context,
+                                    Colors.grey[300]!,
                                   ),
                                 ),
-                                Text(
-                                  checkIn ?? '--:--',
-                                  style: TextStyle(
-                                    fontSize: 16,
-                                    fontWeight: FontWeight.bold,
-                                    color: checkIn != null
-                                        ? Colors.green[700]
-                                        : LegacyThemeColors.muted(
-                                            context,
-                                            Colors.grey,
-                                          ),
+                                Column(
+                                  children: [
+                                    Icon(
+                                      Icons.logout,
+                                      color: Colors.orange[600],
+                                      size: 18,
+                                    ),
+                                    const SizedBox(height: 4),
+                                    Text(
+                                      '下班',
+                                      style: TextStyle(
+                                        fontSize: 11,
+                                        color: LegacyThemeColors.muted(
+                                          context,
+                                          Colors.grey,
+                                        ),
+                                      ),
+                                    ),
+                                    Text(
+                                      checkOut ?? '--:--',
+                                      style: TextStyle(
+                                        fontSize: 16,
+                                        fontWeight: FontWeight.bold,
+                                        color: checkOut != null
+                                            ? Colors.orange[700]
+                                            : LegacyThemeColors.muted(
+                                                context,
+                                                Colors.grey,
+                                              ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                                Container(
+                                  width: 1,
+                                  height: 40,
+                                  color: LegacyThemeColors.border(
+                                    context,
+                                    Colors.grey[300]!,
                                   ),
+                                ),
+                                Column(
+                                  children: [
+                                    Icon(
+                                      Icons.schedule,
+                                      color: Colors.blue[600],
+                                      size: 18,
+                                    ),
+                                    const SizedBox(height: 4),
+                                    Text(
+                                      '工时',
+                                      style: TextStyle(
+                                        fontSize: 11,
+                                        color: LegacyThemeColors.muted(
+                                          context,
+                                          Colors.grey,
+                                        ),
+                                      ),
+                                    ),
+                                    Text(
+                                      '${WorkTimeCalculator.formatHours(hours)}h',
+                                      style: TextStyle(
+                                        fontSize: 16,
+                                        fontWeight: FontWeight.bold,
+                                        color: Colors.blue[700],
+                                      ),
+                                    ),
+                                  ],
                                 ),
                               ],
                             ),
-                            Container(
-                              width: 1,
-                              height: 40,
-                              color: LegacyThemeColors.border(
-                                context,
-                                Colors.grey[300]!,
+                            if (hasCorrection) ...[
+                              const SizedBox(height: 8),
+                              Text(
+                                '原始海康打卡：上班 ${rawCheckIn ?? '未打卡'} · 下班 ${rawCheckOut ?? '未打卡'}',
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  color: LegacyThemeColors.muted(
+                                    context,
+                                    Colors.grey,
+                                  ),
+                                ),
                               ),
-                            ),
-                            Column(
-                              children: [
-                                Icon(
-                                  Icons.logout,
-                                  color: Colors.orange[600],
-                                  size: 18,
-                                ),
-                                const SizedBox(height: 4),
-                                Text(
-                                  '下班',
-                                  style: TextStyle(
-                                    fontSize: 11,
-                                    color: LegacyThemeColors.muted(
-                                      context,
-                                      Colors.grey,
-                                    ),
-                                  ),
-                                ),
-                                Text(
-                                  checkOut ?? '--:--',
-                                  style: TextStyle(
-                                    fontSize: 16,
-                                    fontWeight: FontWeight.bold,
-                                    color: checkOut != null
-                                        ? Colors.orange[700]
-                                        : LegacyThemeColors.muted(
-                                            context,
-                                            Colors.grey,
-                                          ),
-                                  ),
-                                ),
-                              ],
-                            ),
-                            Container(
-                              width: 1,
-                              height: 40,
-                              color: LegacyThemeColors.border(
-                                context,
-                                Colors.grey[300]!,
-                              ),
-                            ),
-                            Column(
-                              children: [
-                                Icon(
-                                  Icons.schedule,
-                                  color: Colors.blue[600],
-                                  size: 18,
-                                ),
-                                const SizedBox(height: 4),
-                                Text(
-                                  '工时',
-                                  style: TextStyle(
-                                    fontSize: 11,
-                                    color: LegacyThemeColors.muted(
-                                      context,
-                                      Colors.grey,
-                                    ),
-                                  ),
-                                ),
-                                Text(
-                                  '${WorkTimeCalculator.formatHours(hours)}h',
-                                  style: TextStyle(
-                                    fontSize: 16,
-                                    fontWeight: FontWeight.bold,
-                                    color: Colors.blue[700],
-                                  ),
-                                ),
-                              ],
-                            ),
+                            ],
                           ],
                         ),
                       ),
-                      const SizedBox(height: 16),
+                      const SizedBox(height: 12),
+                    ],
+                    if (anomaly == null) ...[
+                      SizedBox(
+                        width: double.infinity,
+                        child: OutlinedButton.icon(
+                          key: ValueKey('monthly-correct-duration-$dateStr'),
+                          onPressed: () async {
+                            Navigator.of(context).pop();
+                            await _openDurationCorrection(dateStr);
+                          },
+                          icon: const Icon(
+                            Icons.edit_calendar_outlined,
+                            size: 16,
+                          ),
+                          label: Text(
+                            hasCorrection ? '修改已纠正的上班时长' : '修改这一天上班时长',
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 14),
                     ],
 
                     // BOSS 已填工时。格子里只剩一条状态细条，具体数值放这里，
@@ -2140,7 +2406,7 @@ class MonthlyCalendarScreenState extends State<MonthlyCalendarScreen> {
               ),
               actions: [
                 // 取消修改按钮（恢复默认）
-                if (dayData['isManual'] == true)
+                if (CalendarMarkMerge.hasPersistentUserMark(dayData))
                   TextButton.icon(
                     icon: const Icon(Icons.restore, color: Colors.red),
                     label: const Text(
@@ -2245,6 +2511,117 @@ class MonthlyCalendarScreenState extends State<MonthlyCalendarScreen> {
     return '${hour.toString().padLeft(2, '0')}:${minute.toString().padLeft(2, '0')}';
   }
 
+  /// 打开指定日期的双模式工时纠正弹层，并在保存后检查华天已填工时是否需要对齐。
+  Future<void> _openDurationCorrection(String dateStr) async {
+    final teamNo = _teamNo;
+    final dayData = _monthlyData[dateStr];
+    if (teamNo == null || dayData == null) return;
+    final date = DateTime.parse(dateStr);
+    final anomalyContext =
+        _anomalyContext ??
+        await _baselineService.loadContext(
+          teamNo: teamNo,
+          extraMonthRows: _monthlyData,
+        );
+    if (!mounted) return;
+
+    final selected = await AttendanceCorrectionDialog.show(
+      context: context,
+      date: date,
+      dayData: dayData,
+      anomaly: _monthlyAnomalies[dateStr],
+      baseline: anomalyContext.baseline,
+    );
+    if (selected == null || !mounted) return;
+
+    final MonthlyAttendanceUpdateResult result;
+    if (selected.restoreOriginal) {
+      result = await _monthlyRepository.clearDurationCorrection(
+        teamNo: teamNo,
+        selectedMonth: _selectedMonth,
+        currentData: _monthlyData,
+        holidayPlan: _holidayPlan,
+        dateStr: dateStr,
+      );
+    } else {
+      result = await _monthlyRepository.saveDurationCorrection(
+        teamNo: teamNo,
+        selectedMonth: _selectedMonth,
+        currentData: _monthlyData,
+        dateStr: dateStr,
+        checkIn: selected.checkIn,
+        checkOut: selected.checkOut,
+        directHours: selected.directHours,
+      );
+    }
+    if (!mounted) return;
+    setState(() {
+      _monthlyData = result.monthlyData;
+      _holidayPlan = result.holidayPlan;
+    });
+    await _refreshMonthlyAnomalies();
+    if (!mounted) return;
+
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          selected.restoreOriginal ? '已恢复 $dateStr 原始海康打卡' : '已保存 $dateStr 纠正工时',
+        ),
+      ),
+    );
+
+    final updatedRow = _monthlyData[dateStr];
+    final newHours = CalendarMarkMerge.effectiveHours(updatedRow);
+    if (newHours > 0) {
+      final mismatch = await AttendanceCorrectionDialog.checkBossMismatch(
+        dateStr: dateStr,
+        correctedHours: newHours,
+        storage: _storage,
+      );
+      if (mismatch == null || !mounted) return;
+      final action = await AttendanceCorrectionDialog.promptBossAlignment(
+        context: context,
+        dateStr: dateStr,
+        correctedHours: newHours,
+        bossHours: mismatch.bossHours,
+        canEditRecord: mismatch.canEditRecord,
+      );
+      if (!mounted || action == null || action == BossAlignmentAction.later) {
+        return;
+      }
+      await widget.onOpenWorkLogAlignment?.call(
+        date,
+        suggestedHours: newHours,
+        openWeb: action == BossAlignmentAction.openBossWeb,
+      );
+    }
+  }
+
+  /// 「确认如实记录」消标。
+  Future<void> _dismissDayAnomaly(String dateStr) async {
+    final teamNo = _teamNo;
+    final dayData = _monthlyData[dateStr];
+    if (teamNo == null || dayData == null) return;
+    final signature = AttendanceAnomalyDetector.punchSignatureFromRow(dayData);
+    final result = await _monthlyRepository.dismissAnomaly(
+      teamNo: teamNo,
+      selectedMonth: _selectedMonth,
+      currentData: _monthlyData,
+      dateStr: dateStr,
+      punchSignature: signature,
+    );
+    if (!mounted) return;
+    setState(() {
+      _monthlyData = result.monthlyData;
+      _holidayPlan = result.holidayPlan;
+    });
+    await _refreshMonthlyAnomalies();
+    if (!mounted) return;
+    ScaffoldMessenger.of(
+      context,
+    ).showSnackBar(SnackBar(content: Text('已确认 $dateStr 如实记录')));
+  }
+
   /// 保存日期设置
   Future<void> _saveDaySettings(
     String dateStr,
@@ -2270,6 +2647,7 @@ class MonthlyCalendarScreenState extends State<MonthlyCalendarScreen> {
       _monthlyData = result.monthlyData;
       _holidayPlan = result.holidayPlan;
     });
+    unawaited(_refreshMonthlyAnomalies());
   }
 
   /// 恢复默认类型（从节假日计划）
@@ -2286,6 +2664,7 @@ class MonthlyCalendarScreenState extends State<MonthlyCalendarScreen> {
       _monthlyData = result.monthlyData;
       _holidayPlan = result.holidayPlan;
     });
+    unawaited(_refreshMonthlyAnomalies());
   }
 
   /// 月度统计汇总

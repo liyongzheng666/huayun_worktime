@@ -1,3 +1,4 @@
+import '../models/attendance_anomaly.dart';
 import '../utils/date_helper.dart';
 import '../utils/work_log_csv_parser.dart';
 import '../utils/work_log_submit_script.dart';
@@ -28,6 +29,7 @@ class WeeklyReportPlan {
     this.blockedReason,
     this.earlierDate,
     this.snapshotsByMonth = const {},
+    this.blockingAnomalies = const [],
   });
 
   final DateTime start;
@@ -37,6 +39,9 @@ class WeeklyReportPlan {
   final String? blockedReason;
   final DateTime? earlierDate;
   final Map<String, MonthlyReportSnapshot> snapshotsByMonth;
+
+  /// 拦截本次周报的未处理问题日期清单，供弹窗直接纠偏或确认。
+  final List<AttendanceAnomaly> blockingAnomalies;
 }
 
 /// 检查较早漏报后，取前七个自然日内的逐日月度均衡建议。
@@ -64,14 +69,18 @@ class WeeklyReportPlanService {
     final endKey = DateHelper.formatDate(end);
     String? scope;
 
-    WeeklyReportPlan blocked(String reason, {DateTime? earlier}) =>
-        WeeklyReportPlan(
-          start: start,
-          end: end,
-          scope: scope,
-          blockedReason: reason,
-          earlierDate: earlier,
-        );
+    WeeklyReportPlan blocked(
+      String reason, {
+      DateTime? earlier,
+      List<AttendanceAnomaly> anomalies = const [],
+    }) => WeeklyReportPlan(
+      start: start,
+      end: end,
+      scope: scope,
+      blockedReason: reason,
+      earlierDate: earlier,
+      blockingAnomalies: List.unmodifiable(anomalies),
+    );
 
     try {
       final authRevision = await _storage.loadAuthRevision();
@@ -118,6 +127,7 @@ class WeeklyReportPlanService {
         if (!snapshot.isReady) {
           return blocked(
             '$monthKey：${snapshot.unavailableReason ?? '考勤和华天工时尚未核对完成'}',
+            anomalies: snapshot.unhandledAnomalies,
           );
         }
         final earlier = snapshot.plan!.pendingActual.keys.firstWhere(
@@ -160,6 +170,7 @@ class WeeklyReportPlanService {
         if (!snapshot.isReady) {
           return blocked(
             '$monthKey：${snapshot.unavailableReason ?? '考勤和华天工时尚未核对完成'}',
+            anomalies: snapshot.unhandledAnomalies,
           );
         }
         if (snapshot.reviewScope != scope) {

@@ -21,6 +21,7 @@ class WorkbenchMonthHours {
           ? raw
           : CalendarMarkMerge.applyMark(raw, marks[key]!);
       if (value['isManual'] != true &&
+          !CalendarMarkMerge.isFullyCorrected(value) &&
           SmartDayTypeHelper.parseDataSourceStatus(value['dataSourceStatus']) !=
               DayDataSourceStatus.apiConfirmed) {
         return null;

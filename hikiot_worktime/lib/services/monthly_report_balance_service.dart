@@ -1,13 +1,16 @@
 import 'dart:convert';
 
 import '../core/constants/constants.dart';
+import '../models/attendance_anomaly.dart';
 import '../models/monthly_report_balance.dart';
+import '../utils/attendance_anomaly_detector.dart';
 import '../utils/calendar_mark_merge.dart';
 import '../utils/date_helper.dart';
 import '../utils/smart_day_type_helper.dart';
 import '../utils/work_time_calculator.dart';
 import '../utils/decimal_hours.dart';
 import '../utils/perf_frame_probe.dart';
+import 'attendance_baseline_service.dart';
 import 'storage_service.dart';
 
 /// 一次完整的月度核对结果；不可用与已核对无差额是不同状态。
@@ -23,6 +26,7 @@ class MonthlyReportSnapshot {
     this.reviewScope,
     this.completedThrough,
     this.reportedByDate = const {},
+    this.unhandledAnomalies = const [],
   });
 
   final DateTime month;
@@ -34,6 +38,9 @@ class MonthlyReportSnapshot {
   final String? reviewScope;
   final DateTime? completedThrough;
   final Map<String, int> reportedByDate;
+
+  /// 拦截本次均衡的未处理问题日期清单（用于弹窗直接提供纠正/确认入口）。
+  final List<AttendanceAnomaly> unhandledAnomalies;
 
   /// 仅包含日期、工时和核对状态，不含账号凭据。
   final String fingerprint;
@@ -133,15 +140,25 @@ class MonthlyReportBalanceService {
     String? team;
     String? person;
 
-    MonthlyReportSnapshot unavailable(String reason) => MonthlyReportSnapshot(
+    MonthlyReportSnapshot unavailable(
+      String reason, {
+      List<AttendanceAnomaly> unhandledAnomalies = const [],
+    }) => MonthlyReportSnapshot(
       month: normalizedMonth,
       asOf: moment,
       lastWorkday: lastWorkday,
       bossRevision: revision,
-      fingerprint: jsonEncode([team, monthKey, reason, revision]),
+      fingerprint: jsonEncode([
+        team,
+        monthKey,
+        reason,
+        revision,
+        for (final item in unhandledAnomalies) item.dateStr,
+      ]),
       unavailableReason: reason,
       reviewScope: team == null ? null : jsonEncode([team, person]),
       completedThrough: completedThrough,
+      unhandledAnomalies: List.unmodifiable(unhandledAnomalies),
     );
 
     try {
@@ -235,8 +252,12 @@ class MonthlyReportBalanceService {
         return unavailable('华天已填报日期异常，请重新同步本月工时');
       }
       final objectIds = await _storage.loadWorkLogObjectIds();
+      final anomalyContext = await AttendanceBaselineService(
+        storage: _storage,
+      ).loadContext(teamNo: team, referenceDate: moment, extraMonthRows: merged);
       final actual = <String, int>{};
       final reported = <String, int>{};
+      final blockingAnomalies = <AttendanceAnomaly>[];
       for (var day = 1; day <= monthEnd.day; day++) {
         final date = DateTime(month.year, month.month, day);
         final key = DateHelper.formatDate(date);
@@ -257,8 +278,10 @@ class MonthlyReportBalanceService {
         }
 
         final value = merged[key];
+        final fullyCorrected = CalendarMarkMerge.isFullyCorrected(value);
         if (value == null ||
-            (value['isManual'] != true &&
+            (!fullyCorrected &&
+                value['isManual'] != true &&
                 SmartDayTypeHelper.parseDataSourceStatus(
                       value[SmartDayTypeHelper.dataSourceStatusKey],
                     ) !=
@@ -269,15 +292,27 @@ class MonthlyReportBalanceService {
         if (!_isKnownType(type)) {
           return unavailable('$key 的工作日类型无法确认，请核对考勤');
         }
-        if (value['isManual'] != true &&
-            _hasPunch(value['checkIn']) != _hasPunch(value['checkOut'])) {
+        final effIn = CalendarMarkMerge.effectiveCheckIn(value);
+        final effOut = CalendarMarkMerge.effectiveCheckOut(value);
+        if (!fullyCorrected && _hasPunch(effIn) != _hasPunch(effOut)) {
+          final missingAnomaly = AttendanceAnomalyDetector.detectDay(
+            dateStr: key,
+            dayData: value,
+            baseline: anomalyContext.baseline,
+            settings: anomalyContext.settings,
+            now: moment,
+          );
           return unavailable(
-            DateHelper.isSameDay(date, today) && _hasPunch(value['checkIn'])
+            DateHelper.isSameDay(date, today) && _hasPunch(effIn)
                 ? '$key 尚未取得下班打卡，实际工时未完成，请完成后刷新'
                 : '$key 的打卡不完整，实际工时无法确认，请核对后刷新',
+            unhandledAnomalies: missingAnomaly == null
+                ? const []
+                : [missingAnomaly],
           );
         }
-        final hours = parseHundredths(value['hours']);
+        final effectiveHours = CalendarMarkMerge.effectiveHours(value);
+        final hours = parseHundredths(effectiveHours);
         if (hours == null) {
           return unavailable('$key 的实际工时异常，请核对考勤');
         }
@@ -289,9 +324,35 @@ class MonthlyReportBalanceService {
           return unavailable('$key 的华天工时尚未与当前账号核对，请刷新本月华天工时');
         }
         // 0 小时的已知记录也属于已填日志，不能推荐再创建一条。
-        if (reportedValue > 0 || objectIds.containsKey(key)) {
+        final isReported = reportedValue > 0 || objectIds.containsKey(key);
+        if (isReported) {
           reported[key] = reportedValue;
+        } else {
+          // 仅拦截尚未提交华天的未处理问题日期，已提交的历史日期不阻塞后续新周报与月度均衡。
+          final anomaly = AttendanceAnomalyDetector.detectDay(
+            dateStr: key,
+            dayData: value,
+            baseline: anomalyContext.baseline,
+            settings: anomalyContext.settings,
+            now: moment,
+          );
+          if (anomaly != null) {
+            blockingAnomalies.add(anomaly);
+          }
         }
+      }
+      if (blockingAnomalies.isNotEmpty) {
+        final preview = blockingAnomalies
+            .take(3)
+            .map((a) => '${a.dateStr}（${a.shortReason}）')
+            .join('、');
+        final suffix = blockingAnomalies.length > 3
+            ? ' 等 ${blockingAnomalies.length} 天'
+            : '';
+        return unavailable(
+          '发现未处理的考勤问题日期：$preview$suffix，请先纠正上班时长或确认如实记录后再生成建议',
+          unhandledAnomalies: blockingAnomalies,
+        );
       }
       if (team != await _storage.loadTeamNo() ||
           person != await _storage.loadPersonNo()) {

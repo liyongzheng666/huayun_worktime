@@ -27,16 +27,19 @@ class AttendanceData {
     this.crossDayPunchTime,
   });
 
-  /// 是否有有效的打卡数据（至少有上班打卡）
-  bool get hasValidData =>
+  /// 是否有有效的上班打卡
+  bool get hasCheckIn =>
       checkIn != null && checkIn!.isNotEmpty && checkIn != '-';
 
+  /// 是否有有效的下班打卡
+  bool get hasCheckOut =>
+      checkOut != null && checkOut!.isNotEmpty && checkOut != '-';
+
+  /// 是否有任意一侧的有效打卡数据（修复仅打下班卡、早上漏打卡被误判无考勤的问题）
+  bool get hasValidData => hasCheckIn || hasCheckOut;
+
   /// 是否有完整的上下班打卡
-  bool get hasFullPunch =>
-      hasValidData &&
-      checkOut != null &&
-      checkOut!.isNotEmpty &&
-      checkOut != '-';
+  bool get hasFullPunch => hasCheckIn && hasCheckOut;
 
   /// 比较两个考勤数据是否一致（用于智能更新判断）
   bool isConsistentWith(AttendanceData other) {

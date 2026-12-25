@@ -184,6 +184,112 @@ class DailyAttendanceRepository {
     );
   }
 
+  /// 保存双模式工时纠正（保留原日期类型并同步重算当日展示数据）。
+  Future<DailyMarkMutationResult?> saveDurationCorrection({
+    required DateTime selectedDate,
+    required Map<String, dynamic> currentData,
+    Map<String, dynamic>? attendanceData,
+    String? checkIn,
+    String? checkOut,
+    double? directHours,
+    String? teamNo,
+  }) async {
+    final resolvedTeamNo = teamNo ?? await _storage.loadTeamNo();
+    if (resolvedTeamNo == null) return null;
+
+    final dateStr = DateHelper.formatDate(selectedDate);
+    final marks = await _storage.loadCalendarMarks(resolvedTeamNo);
+    final existingMark = marks[dateStr];
+    final markData = directHours != null
+        ? CalendarMarkMerge.buildHoursCorrectionMark(
+            existingMark: existingMark,
+            hours: directHours,
+          )
+        : CalendarMarkMerge.buildTimeCorrectionMark(
+            existingMark: existingMark,
+            checkIn: checkIn,
+            checkOut: checkOut,
+          );
+    await _storage.saveSingleCalendarMark(resolvedTeamNo, dateStr, markData);
+
+    final base = Map<String, dynamic>.from(currentData);
+    if (attendanceData != null) {
+      base['checkIn'] ??= attendanceData['checkInTime'];
+      base['checkOut'] ??= attendanceData['checkOutTime'];
+      base['apiHours'] ??= attendanceData['hours'];
+    }
+    return DailyMarkMutationResult(
+      teamNo: resolvedTeamNo,
+      dateStr: dateStr,
+      dayData: CalendarMarkMerge.applyMark(base, markData),
+    );
+  }
+
+  /// 「确认如实记录」消标。
+  Future<DailyMarkMutationResult?> dismissAnomaly({
+    required DateTime selectedDate,
+    required Map<String, dynamic> currentData,
+    required String punchSignature,
+    String? teamNo,
+  }) async {
+    final resolvedTeamNo = teamNo ?? await _storage.loadTeamNo();
+    if (resolvedTeamNo == null) return null;
+
+    final dateStr = DateHelper.formatDate(selectedDate);
+    final marks = await _storage.loadCalendarMarks(resolvedTeamNo);
+    final markData = CalendarMarkMerge.buildDismissAnomalyMark(
+      existingMark: marks[dateStr],
+      punchSignature: punchSignature,
+    );
+    await _storage.saveSingleCalendarMark(resolvedTeamNo, dateStr, markData);
+
+    return DailyMarkMutationResult(
+      teamNo: resolvedTeamNo,
+      dateStr: dateStr,
+      dayData: CalendarMarkMerge.applyMark(currentData, markData),
+    );
+  }
+
+  /// 仅清除手工工时纠正与消标，恢复原始打卡计算。
+  Future<DailyMarkMutationResult?> clearDurationCorrection({
+    required DateTime selectedDate,
+    required Map<String, dynamic> currentData,
+    required Map<String, String> holidayPlan,
+    Map<String, dynamic>? attendanceData,
+    String? teamNo,
+  }) async {
+    final resolvedTeamNo = teamNo ?? await _storage.loadTeamNo();
+    if (resolvedTeamNo == null) return null;
+
+    final dateStr = DateHelper.formatDate(selectedDate);
+    final marks = await _storage.loadCalendarMarks(resolvedTeamNo);
+    final stripped = CalendarMarkMerge.stripCorrectionFields(marks[dateStr]);
+    if (stripped == null) {
+      marks.remove(dateStr);
+    } else {
+      marks[dateStr] = stripped;
+    }
+    await _storage.saveCalendarMarks(resolvedTeamNo, marks);
+
+    final defaultType =
+        holidayPlan[dateStr] ??
+        (selectedDate.weekday <= 5
+            ? AppConstants.typeWorkday
+            : AppConstants.typeRestDay);
+    final restored = CalendarMarkMerge.restoreDefault(
+      currentData,
+      defaultType,
+      attendanceData: attendanceData,
+    );
+    return DailyMarkMutationResult(
+      teamNo: resolvedTeamNo,
+      dateStr: dateStr,
+      dayData: stripped == null
+          ? restored
+          : CalendarMarkMerge.applyMark(restored, stripped),
+    );
+  }
+
   Future<DailyMarkMutationResult?> saveManualMark({
     required DateTime selectedDate,
     required Map<String, dynamic> markData,
@@ -288,22 +394,32 @@ class DailyAttendanceRepository {
       );
     }
 
+    result['checkIn'] = attendance.checkIn;
+    result['checkOut'] = attendance.checkOut;
+    result['apiHours'] = attendance.hours;
     result['hasCrossDayPunch'] = attendance.hasCrossDayPunch;
     result['crossDayPunchTime'] = attendance.crossDayPunchTime;
-
-    if (result['isManual'] == true) {
-      return result;
-    }
-
     result[SmartDayTypeHelper.dataSourceStatusKey] =
         SmartDayTypeHelper.dataSourceStatusApiConfirmed;
+
+    final savedMarks = await _storage.loadCalendarMarks(teamNo);
+    final savedMark = savedMarks[dateKey];
+
+    if (result['isManual'] == true ||
+        CalendarMarkMerge.hasPersistentUserMark(savedMark)) {
+      if (savedMark != null) {
+        return CalendarMarkMerge.applyMark(result, savedMark);
+      }
+      return result;
+    }
 
     final newType = SmartDayTypeHelper.inferDayType(
       currentType: result['type'] as String?,
       hours: attendance.hours,
       dateStr: dateKey,
       isManual: false,
-      hasCheckIn: attendance.hasValidData,
+      hasCheckIn: attendance.hasCheckIn,
+      hasCheckOut: attendance.hasCheckOut,
       dataSourceStatus: DayDataSourceStatus.apiConfirmed,
     );
 

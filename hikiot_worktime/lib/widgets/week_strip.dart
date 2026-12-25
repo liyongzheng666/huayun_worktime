@@ -208,6 +208,11 @@ class WeekStripState extends State<WeekStrip> {
     final isSelected = _isSameDay(date, widget.selectedDate);
     final isToday = _isSameDay(date, DateHelper.getWorkDate());
     final isWeekend = date.weekday >= 6;
+    final hasAnomaly = summary?.hasAnomaly == true;
+    final isMissing = summary?.anomaly?.isMissingPunch == true;
+    final anomalyColor = isMissing
+        ? const Color(0xFFD32F2F)
+        : const Color(0xFFE65100);
 
     final Color textColor;
     if (isSelected) {
@@ -226,72 +231,103 @@ class WeekStripState extends State<WeekStrip> {
         widget.onDateSelected(date);
       },
       borderRadius: BorderRadius.circular(12),
-      child: Container(
-        margin: const EdgeInsets.symmetric(horizontal: 2),
-        padding: const EdgeInsets.symmetric(vertical: 6),
-        decoration: BoxDecoration(
-          color: isSelected ? colors.primary : Colors.transparent,
-          borderRadius: BorderRadius.circular(12),
-          // 今天但未选中时用描边标出，不跟选中态抢视觉
-          border: !isSelected && isToday
-              ? Border.all(
-                  color: colors.primary.withValues(alpha: 0.6),
-                  width: 1.2,
-                )
-              : null,
-        ),
-        // 整格内容随字体放大而变高，而 PageView 高度是固定的。
-        // 用 FittedBox 让内容整体缩放，避免任何字号下溢出。
-        child: FittedBox(
-          fit: BoxFit.scaleDown,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Text(
-                weekday,
-                style: TextStyle(
-                  fontSize: 11,
-                  color: isSelected
-                      ? colors.onPrimary.withValues(alpha: 0.8)
-                      : colors.onSurfaceVariant,
-                ),
-              ),
-              const SizedBox(height: 2),
-              Text(
-                '${date.day}',
-                style: TextStyle(
-                  fontSize: 15,
-                  height: 1.1,
-                  fontWeight: FontWeight.w600,
-                  color: textColor,
-                ),
-              ),
-              const SizedBox(height: 2),
-              // 工时最长是「11.10」，窄屏上宁可缩小也不能被裁掉
-              SizedBox(
-                height: 12,
-                child: FittedBox(
-                  fit: BoxFit.scaleDown,
-                  child: Text(
-                    summary != null && summary.hasHours
-                        ? WorkTimeCalculator.formatHours(summary.hours!)
-                        : '--',
+      child: Stack(
+        children: [
+          Container(
+            width: double.infinity,
+            margin: const EdgeInsets.symmetric(horizontal: 2),
+            padding: const EdgeInsets.symmetric(vertical: 6),
+            decoration: BoxDecoration(
+              color: isSelected ? colors.primary : Colors.transparent,
+              borderRadius: BorderRadius.circular(12),
+              // 问题日期醒目描边；否则今天未选中时用主色描边
+              border: !isSelected && hasAnomaly
+                  ? Border.all(color: anomalyColor, width: 1.5)
+                  : !isSelected && isToday
+                  ? Border.all(
+                      color: colors.primary.withValues(alpha: 0.6),
+                      width: 1.2,
+                    )
+                  : null,
+            ),
+            // 整格内容随字体放大而变高，而 PageView 高度是固定的。
+            // 用 FittedBox 让内容整体缩放，避免任何字号下溢出。
+            child: FittedBox(
+              fit: BoxFit.scaleDown,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    weekday,
                     style: TextStyle(
-                      fontSize: 10,
-                      height: 1.0,
-                      fontFeatures: const [FontFeature.tabularFigures()],
+                      fontSize: 11,
                       color: isSelected
-                          ? colors.onPrimary
-                          : textColor.withValues(alpha: 0.72),
+                          ? colors.onPrimary.withValues(alpha: 0.8)
+                          : colors.onSurfaceVariant,
                     ),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    '${date.day}',
+                    style: TextStyle(
+                      fontSize: 15,
+                      height: 1.1,
+                      fontWeight: FontWeight.w600,
+                      color: textColor,
+                    ),
+                  ),
+                  const SizedBox(height: 2),
+                  // 工时最长是「11.10」，窄屏上宁可缩小也不能被裁掉
+                  SizedBox(
+                    height: 12,
+                    child: FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: Text(
+                        summary != null && summary.hasHours
+                            ? WorkTimeCalculator.formatHours(summary.hours!)
+                            : '--',
+                        style: TextStyle(
+                          fontSize: 10,
+                          height: 1.0,
+                          fontFeatures: const [FontFeature.tabularFigures()],
+                          color: isSelected
+                              ? colors.onPrimary
+                              : textColor.withValues(alpha: 0.72),
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 3),
+                  _buildStatusDot(summary, isSelected),
+                ],
+              ),
+            ),
+          ),
+          if (hasAnomaly)
+            Positioned(
+              key: ValueKey('week-strip-anomaly-${summary!.dateStr}'),
+              top: 2,
+              right: 4,
+              child: Container(
+                width: 12,
+                height: 12,
+                decoration: BoxDecoration(
+                  color: isSelected ? Colors.white : anomalyColor,
+                  shape: BoxShape.circle,
+                ),
+                alignment: Alignment.center,
+                child: Text(
+                  '!',
+                  style: TextStyle(
+                    fontSize: 8.5,
+                    height: 1.0,
+                    fontWeight: FontWeight.w900,
+                    color: isSelected ? anomalyColor : Colors.white,
                   ),
                 ),
               ),
-              const SizedBox(height: 3),
-              _buildStatusDot(summary, isSelected),
-            ],
-          ),
-        ),
+            ),
+        ],
       ),
     );
   }

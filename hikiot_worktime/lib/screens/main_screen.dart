@@ -214,6 +214,22 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
     await _workLogKey.currentState?.handleWrapUpAction(date, action);
   }
 
+  /// 从今日页或月度页纠正工时后，直达工作日志页对齐华天已提交记录（需用户确认）。
+  Future<void> _openWorkLogForBossAlignment(
+    DateTime date, {
+    double? suggestedHours,
+    bool openWeb = false,
+  }) async {
+    if (!mounted) return;
+    ++_tabRevision;
+    setState(() => _currentIndex = 2);
+    await _workLogKey.currentState?.openForBossAlignment(
+      date,
+      suggestedHours: suggestedHours,
+      openWeb: openWeb,
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
@@ -246,6 +262,7 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
                   dailyRepository: _dailyRepository,
                   isActive: _currentIndex == 0 && _startupReady,
                   onWrapUpAction: _openWrapUpTask,
+                  onOpenWorkLogAlignment: _openWorkLogForBossAlignment,
                 ),
               ),
               TickerMode(
@@ -256,6 +273,7 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
                   token: widget.token,
                   autoInitialize: false,
                   apiClient: _apiClient,
+                  onOpenWorkLogAlignment: _openWorkLogForBossAlignment,
                 ),
               ),
               TickerMode(

@@ -3,6 +3,7 @@ import '../utils/date_helper.dart';
 import '../utils/smart_day_type_helper.dart';
 import '../utils/work_time_calculator.dart';
 import '../utils/work_log_csv_parser.dart';
+import 'attendance_anomaly.dart';
 
 enum TodayWrapUpAction {
   refresh,
@@ -92,6 +93,8 @@ class TodayWrapUpSummary {
     bool attendanceLoading = false,
     bool attendanceFailed = false,
     DateTime? now,
+    AttendanceAnomaly? anomaly,
+    bool hasManualCorrection = false,
   }) {
     final current = now ?? DateTime.now();
     final dateMatches =
@@ -144,6 +147,21 @@ class TodayWrapUpSummary {
         label: '跨天打卡待核对',
         detail: '请核对记录所属日期和工时',
         status: TodayWrapUpItemStatus.pending,
+      );
+    } else if (anomaly != null) {
+      attendance = TodayWrapUpItem(
+        label: anomaly.headline,
+        detail: anomaly.detail,
+        status: TodayWrapUpItemStatus.pending,
+      );
+    } else if (hasManualCorrection &&
+        effectiveHours != null &&
+        effectiveHours.isFinite &&
+        effectiveHours > 0) {
+      attendance = TodayWrapUpItem(
+        label: '工时已手动纠正',
+        detail: '已按 ${WorkTimeCalculator.formatHours(effectiveHours)} 小时对齐统计与汇报',
+        status: TodayWrapUpItemStatus.complete,
       );
     } else if (rest || trip) {
       attendance = TodayWrapUpItem(

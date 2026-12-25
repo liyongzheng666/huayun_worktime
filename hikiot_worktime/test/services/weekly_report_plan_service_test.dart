@@ -180,6 +180,11 @@ void main() {
 
   test('本周存在无法分配正工时的日期，提示核对整月', () async {
     await seedMonth(DateTime(2026, 8), actual: {28: 0.06});
+    // 该用例专门验证 0.06h 无法按 0.10h 步长分配正工时，先将该日确认为如实记录以通过异常拦截。
+    await storage.saveSingleCalendarMark(team, '2026-08-28', {
+      'isManual': false,
+      'anomalyDismissed': true,
+    });
     await seedMonth(DateTime(2026, 9));
     await seedEntries(['2026-08-28']);
     final plan = await service.load();

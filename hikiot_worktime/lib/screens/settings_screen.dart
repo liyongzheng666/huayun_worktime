@@ -5,9 +5,11 @@ import 'package:flutter/services.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'dart:io';
 import 'dart:async';
+import '../models/attendance_anomaly.dart';
 import '../services/app_theme_controller.dart';
 import '../services/app_update_platform.dart';
 import '../services/app_update_service.dart';
+import '../services/attendance_baseline_service.dart';
 import '../services/session_service.dart';
 import '../services/storage_service.dart';
 import '../services/hikiot_api_client.dart';
@@ -73,6 +75,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
   // 跨天打卡提醒截止时间
   TimeOfDay _crossDayTime = const TimeOfDay(hour: 4, minute: 0);
 
+  // 考勤异常检测配置与当前自动基准
+  AttendanceAnomalySettings _anomalySettings =
+      const AttendanceAnomalySettings();
+  DailyCheckInBaseline? _dailyBaseline;
+
   // 用户信息
   String? _userName;
   String? _teamNo;
@@ -128,9 +135,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
       _extendedTargetRange = snapshot.extendedTargetRange;
       _debugToolsEnabled = snapshot.debugToolsEnabled;
+      _anomalySettings = snapshot.anomalySettings;
       _userName = snapshot.userName;
       _teamNo = snapshot.teamNo;
       _teamName = snapshot.teamName;
+      final anomalyContext = await AttendanceBaselineService(
+        storage: _storage,
+      ).loadContext(teamNo: _teamNo);
+      _dailyBaseline = anomalyContext.baseline;
 
       // 初始化 API 客户端
       final token = snapshot.token;
@@ -262,6 +274,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   _buildLunchTimeSettings(),
                   const SizedBox(height: 12),
                   _buildCrossDaySettings(),
+                  const SizedBox(height: 12),
+                  _buildAnomalyDetectionSettings(),
                   const SizedBox(height: 20),
                   _buildSectionHeaderWithHelp(
                     '打卡提醒（实验性功能）',
@@ -881,6 +895,192 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 color: LegacyThemeColors.muted(context, Colors.grey[600]!),
               ),
             ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// 保存考勤异常检测配置并刷新基准预览
+  Future<void> _updateAnomalySettings(AttendanceAnomalySettings next) async {
+    await _settingsRepository.saveAttendanceAnomalySettings(next);
+    final anomalyContext = await AttendanceBaselineService(
+      storage: _storage,
+    ).loadContext(teamNo: _teamNo);
+    if (!mounted) return;
+    setState(() {
+      _anomalySettings = next;
+      _dailyBaseline = anomalyContext.baseline;
+    });
+  }
+
+  Future<void> _pickManualBaselineStart() async {
+    final currentMinutes =
+        _anomalySettings.manualBaselineMinutes ??
+        _dailyBaseline?.autoMedianMinutes ??
+        (8 * 60 + 30);
+    final initial = TimeOfDay(
+      hour: (currentMinutes ~/ 60) % 24,
+      minute: currentMinutes % 60,
+    );
+    final picked = await showTimePicker(
+      context: context,
+      initialTime: initial,
+      builder: (context, child) {
+        return MediaQuery(
+          data: MediaQuery.of(context).copyWith(alwaysUse24HourFormat: true),
+          child: child!,
+        );
+      },
+    );
+    if (picked == null || !mounted) return;
+    HapticUtils.selectionClick();
+    await _updateAnomalySettings(
+      _anomalySettings.copyWith(manualBaselineStart: _formatTime(picked)),
+    );
+  }
+
+  /// 考勤异常检测设置卡片
+  Widget _buildAnomalyDetectionSettings() {
+    final colors = Theme.of(context).colorScheme;
+    final baseline = _dailyBaseline;
+    final String baselineSummary;
+    if (_anomalySettings.manualBaselineStart != null) {
+      baselineSummary = '${_anomalySettings.manualBaselineStart}（手动固定）';
+    } else if (baseline?.autoMedianTimeStr != null) {
+      baselineSummary =
+          '${baseline!.autoMedianTimeStr}（自动统计 · 近 ${baseline.sampleCount} 天正常打卡）';
+    } else {
+      final count = baseline?.sampleCount ?? 0;
+      baselineSummary = '样本不足 3 天（当前 $count 天），暂仅检测缺卡与不足 8H';
+    }
+
+    return Card(
+      key: const ValueKey('settings-anomaly-card'),
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Icon(Icons.fact_check_outlined, size: 20, color: colors.primary),
+                const SizedBox(width: 8),
+                const Expanded(
+                  child: Text(
+                    '考勤异常检测',
+                    style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
+                  ),
+                ),
+                Switch(
+                  key: const ValueKey('settings-anomaly-switch'),
+                  value: _anomalySettings.enabled,
+                  onChanged: (value) {
+                    HapticUtils.selectionClick();
+                    unawaited(
+                      _updateAnomalySettings(
+                        _anomalySettings.copyWith(enabled: value),
+                      ),
+                    );
+                  },
+                ),
+              ],
+            ),
+            Text(
+              '自动标记缺卡、早上偏晚疑似忘打卡、不足 8H 与过点未打下班卡等问题日期',
+              style: TextStyle(
+                fontSize: 12,
+                color: LegacyThemeColors.muted(context, Colors.grey[600]!),
+              ),
+            ),
+            if (_anomalySettings.enabled) ...[
+              const Divider(height: 22),
+              Row(
+                children: [
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        const Text(
+                          '日常上班时间基准',
+                          style: TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        const SizedBox(height: 3),
+                        Text(
+                          baselineSummary,
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: LegacyThemeColors.muted(
+                              context,
+                              Colors.grey[700]!,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  TextButton(
+                    onPressed: _pickManualBaselineStart,
+                    child: Text(
+                      _anomalySettings.manualBaselineStart == null
+                          ? '手动固定'
+                          : '修改',
+                    ),
+                  ),
+                ],
+              ),
+              if (_anomalySettings.manualBaselineStart != null)
+                Align(
+                  alignment: Alignment.centerRight,
+                  child: TextButton.icon(
+                    onPressed: () {
+                      HapticUtils.selectionClick();
+                      unawaited(
+                        _updateAnomalySettings(
+                          _anomalySettings.copyWith(clearManualBaseline: true),
+                        ),
+                      );
+                    },
+                    icon: const Icon(Icons.auto_awesome, size: 15),
+                    label: const Text('恢复自动统计中位数'),
+                    style: TextButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
+                    ),
+                  ),
+                ),
+              const SizedBox(height: 10),
+              const Text(
+                '疑似早上忘打卡判定阈值（晚于日常上班时间）',
+                style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+              ),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                children: const [30, 45, 60, 90, 120].map((minutes) {
+                  final selected =
+                      _anomalySettings.lateThresholdMinutes == minutes;
+                  return ChoiceChip(
+                    label: Text('$minutes 分钟'),
+                    selected: selected,
+                    onSelected: (picked) {
+                      if (!picked) return;
+                      HapticUtils.selectionClick();
+                      unawaited(
+                        _updateAnomalySettings(
+                          _anomalySettings.copyWith(
+                            lateThresholdMinutes: minutes,
+                          ),
+                        ),
+                      );
+                    },
+                  );
+                }).toList(),
+              ),
+            ],
           ],
         ),
       ),

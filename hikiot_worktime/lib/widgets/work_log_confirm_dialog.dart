@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 
 import '../core/theme/legacy_theme_colors.dart';
 import '../core/theme/theme.dart';
+import '../models/attendance_anomaly.dart';
 import '../services/work_log_repository.dart';
 import '../models/monthly_report_balance.dart';
 import '../services/monthly_report_balance_service.dart';
@@ -20,26 +21,38 @@ class WorkLogConfirmOutcome {
   /// 确认提交，[actWork] 是最终工时
   const WorkLogConfirmOutcome.submit(this.actWork, {this.monthlyBalance})
     : changeProject = false,
-      changeAuditor = false;
+      changeAuditor = false,
+      correctDuration = false;
 
   /// 要求改选项目，回到项目选择框
   const WorkLogConfirmOutcome.changeProject()
     : actWork = null,
       monthlyBalance = null,
       changeProject = true,
-      changeAuditor = false;
+      changeAuditor = false,
+      correctDuration = false;
 
   /// 要求改选审核人，回到审核人选择框
   const WorkLogConfirmOutcome.changeAuditor()
     : actWork = null,
       monthlyBalance = null,
       changeProject = false,
-      changeAuditor = true;
+      changeAuditor = true,
+      correctDuration = false;
+
+  /// 用户选择先去纠正当日考勤时长后再回来核对提交
+  const WorkLogConfirmOutcome.correctDuration()
+    : actWork = null,
+      monthlyBalance = null,
+      changeProject = false,
+      changeAuditor = false,
+      correctDuration = true;
 
   final String? actWork;
   final MonthlyReportSnapshot? monthlyBalance;
   final bool changeProject;
   final bool changeAuditor;
+  final bool correctDuration;
 }
 
 /// 提交前的核对对话框
@@ -71,6 +84,8 @@ class WorkLogConfirmDialog {
     required Map<String, String> constants,
     bool canChangeProject = false,
     bool canChangeAuditor = false,
+    bool canCorrectDuration = false,
+    AttendanceAnomaly? anomaly,
     DateTime? now,
     MonthlyReportBalanceService? balanceService,
   }) async {
@@ -157,6 +172,70 @@ class WorkLogConfirmDialog {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 mainAxisSize: MainAxisSize.min,
                 children: [
+                  if (anomaly != null)
+                    Container(
+                      key: const ValueKey('confirm-dialog-anomaly-warning'),
+                      margin: const EdgeInsets.only(bottom: 10),
+                      padding: const EdgeInsets.all(10),
+                      decoration: BoxDecoration(
+                        color: LegacyThemeColors.panel(
+                          context,
+                          AppColors.warningLight,
+                        ),
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(color: AppColors.warning),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            '⚠️ 问题日期 · ${anomaly.headline}',
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w700,
+                              color: AppColors.warningDark,
+                            ),
+                          ),
+                          const SizedBox(height: 4),
+                          Text(
+                            anomaly.detail,
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              color: AppColors.warningDark,
+                            ),
+                          ),
+                          if (canCorrectDuration) ...[
+                            const SizedBox(height: 6),
+                            TextButton.icon(
+                              onPressed: () => Navigator.pop(
+                                dialogContext,
+                                const WorkLogConfirmOutcome.correctDuration(),
+                              ),
+                              style: TextButton.styleFrom(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 8,
+                                  vertical: 4,
+                                ),
+                                minimumSize: Size.zero,
+                                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                foregroundColor: AppColors.warningDark,
+                              ),
+                              icon: const Icon(
+                                Icons.edit_calendar_outlined,
+                                size: 15,
+                              ),
+                              label: const Text(
+                                '先去纠正考勤工时',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
                   // BOSS 不做去重，这里必须显式警示，否则会静默产生重复日志
                   if (alreadyFiled)
                     Container(

@@ -95,12 +95,14 @@ class MonthlyAttendanceMergeService {
       dataMap[date] = mergedRow;
 
       final checkIn = record['checkIn'] as String?;
+      final checkOut = record['checkOut'] as String?;
       final newType = SmartDayTypeHelper.inferDayType(
         currentType: dataMap[date]!['type'] as String?,
         hours: hours,
         dateStr: date,
         isManual: dataMap[date]!['isManual'] == true,
         hasCheckIn: checkIn != null && checkIn.isNotEmpty && checkIn != '-',
+        hasCheckOut: checkOut != null && checkOut.isNotEmpty && checkOut != '-',
         dataSourceStatus: SmartDayTypeHelper.parseDataSourceStatus(
           dataMap[date]![SmartDayTypeHelper.dataSourceStatusKey],
         ),
