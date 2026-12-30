@@ -124,6 +124,9 @@ void main() {
     final september = plan.snapshotsByMonth['2026-09']!;
     expect(september.plan!.carryover, -1);
     expect(plan.gapWarnings, isEmpty);
+    expect(plan.carryoverSummaries, hasLength(2));
+    expect(plan.carryoverSummaries[0].title, '2026-08 均衡后盈余 +0.08 小时（少填）');
+    expect(plan.carryoverSummaries[1].title, '2026-09 均衡后亏欠 -0.01 小时（多填）');
     expect(await balance.isCurrent(september), isTrue);
     await saveReported('2026-09', {'2026-09-01': 8.0, '2026-09-02': 8.3});
     expect(await balance.isCurrent(september), isFalse);
@@ -238,6 +241,9 @@ void main() {
     expect(plan.gapWarnings.single, contains('2026-09'));
     expect(plan.gapWarnings.single, contains('0.30 小时'));
     expect(plan.gapWarnings.single, contains('超过 0.20 小时'));
+    expect(plan.carryoverSummaries, hasLength(1));
+    expect(plan.carryoverSummaries.single.title, '2026-09 均衡后亏欠 -0.30 小时（多填）');
+    expect(plan.carryoverSummaries.single.exceedsLimit, isTrue);
   });
 
   test('逐笔提交后移除已填日期，剩余逐日均衡值保持一致', () async {

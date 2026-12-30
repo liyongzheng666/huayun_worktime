@@ -7,6 +7,7 @@ class QuickActionCapsule extends StatelessWidget {
     required this.icon,
     required this.title,
     required this.subtitle,
+    this.subtitleColor,
     this.loading = false,
     this.emphasized = false,
     this.onTap,
@@ -15,6 +16,7 @@ class QuickActionCapsule extends StatelessWidget {
   final IconData icon;
   final String title;
   final String subtitle;
+  final Color? subtitleColor;
   final bool loading;
   final bool emphasized;
   final VoidCallback? onTap;
@@ -74,7 +76,7 @@ class QuickActionCapsule extends StatelessWidget {
                       subtitle,
                       style: TextStyle(
                         fontSize: 11,
-                        color: colors.onSurfaceVariant,
+                        color: subtitleColor ?? colors.onSurfaceVariant,
                       ),
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,

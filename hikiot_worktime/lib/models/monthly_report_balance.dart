@@ -3,6 +3,41 @@ import '../utils/decimal_hours.dart';
 /// 月度差额无法继续分配时，提示用户核对已有日报。
 enum MonthlyReportProblem { overReported, noPendingDates, capacityExceeded }
 
+/// 均衡后结转方向：
+/// - [balanced]：实际工时与累计填报一致（0.00 小时）
+/// - [surplus]：盈余（实际工时 > 累计填报，少填，后续工作日可多填补平）
+/// - [deficit]：亏欠（填报工时 > 实际工时，多填，后续工作日需少填抵扣）
+enum MonthlyCarryoverKind { balanced, surplus, deficit }
+
+/// 均衡后盈余 / 亏欠的统一展示文案模型，供日志主页、整月弹窗、周报确认、内联建议与月底核对共用。
+class MonthlyCarryoverSummary {
+  const MonthlyCarryoverSummary({
+    required this.kind,
+    required this.carryover,
+    required this.exceedsLimit,
+    required this.compactText,
+    required this.title,
+    required this.detail,
+  });
+
+  final MonthlyCarryoverKind kind;
+
+  /// 有符号结转差额，单位为百分之一小时（>0 盈余/少填，<0 亏欠/多填）。
+  final int carryover;
+
+  /// 结转差额绝对值是否超过 0.20 小时警报阈值。
+  final bool exceedsLimit;
+
+  /// 紧凑短文案（胶囊副标题/内联标签），例如 `盈余 +0.08h`、`亏欠 -0.12h`、`均衡已平衡`。
+  final String compactText;
+
+  /// 明确标题，例如 `均衡后盈余 +0.08 小时（少填）`、`均衡后亏欠 -0.12 小时（多填）`。
+  final String title;
+
+  /// 白话解释与下一步处理说明。
+  final String detail;
+}
+
 /// 月度填报建议，全部工时以 0.01 小时为单位保存。
 ///
 /// [carryover] 是本次建议分配后剩余（正数）或欠缺（负数）的结转差额，留待后续工作日补平/抵扣；
@@ -171,16 +206,99 @@ class MonthlyReportBalance {
     );
   }
 
+  /// 生成统一的均衡后盈余 / 亏欠 / 已平衡展示摘要，供所有相关入口复用。
+  static MonthlyCarryoverSummary describeCarryover(
+    MonthlyReportPlan plan, {
+    bool isFinalMonthEnd = false,
+    String? prefix,
+  }) {
+    final head = prefix == null || prefix.isEmpty ? '' : '$prefix ';
+    final carryover = plan.carryover;
+    final absHours = formatHundredths(carryover.abs());
+    final capHint = plan.suggestions.isNotEmpty ? '已按单日 ±0.20 小时上限分配，' : '';
+
+    if (carryover == 0) {
+      return MonthlyCarryoverSummary(
+        kind: MonthlyCarryoverKind.balanced,
+        carryover: 0,
+        exceedsLimit: false,
+        compactText: '均衡已平衡',
+        title: '$head均衡后已平衡 0.00 小时',
+        detail: '实际工时与累计填报一致，无盈余也无亏欠。',
+      );
+    }
+
+    if (carryover > 0) {
+      final String detail;
+      if (plan.exceedsGapLimit) {
+        detail =
+            '$capHint实际打卡比累计填报多 $absHours 小时（超过 0.20 小时），'
+            '请核对已填日报或由后续工作日继续多填补平。';
+      } else if (isFinalMonthEnd && carryover < _step) {
+        detail =
+            '已到月底核对时间。实际打卡比累计填报多 $absHours 小时'
+            '（不足 0.10 小时），建议最终舍弃。';
+      } else if (isFinalMonthEnd) {
+        detail =
+            '已到月底核对时间。实际打卡比累计填报多 $absHours 小时，'
+            '请核对未填日期或已填日报。';
+      } else if (carryover < _step) {
+        detail =
+            '实际打卡比累计填报多 $absHours 小时（不足 0.10 小时），'
+            '先保留至后续工作日凑整补平，月底再最终核对。';
+      } else {
+        detail =
+            '实际打卡比累计填报多 $absHours 小时（≤ 0.20 小时），'
+            '将留待后续工作日多填补平。';
+      }
+      return MonthlyCarryoverSummary(
+        kind: MonthlyCarryoverKind.surplus,
+        carryover: carryover,
+        exceedsLimit: plan.exceedsGapLimit,
+        compactText: plan.exceedsGapLimit
+            ? '盈余超限 +${absHours}h'
+            : '盈余 +${absHours}h',
+        title: '$head均衡后盈余 +$absHours 小时（少填）',
+        detail: detail,
+      );
+    }
+
+    final String detail;
+    if (plan.exceedsGapLimit) {
+      detail =
+          '$capHint累计填报比实际打卡多 $absHours 小时（超过 0.20 小时），'
+          '请核对已填日报或由后续工作日继续少填抵扣。';
+    } else if (isFinalMonthEnd) {
+      detail =
+          '已到月底核对时间。累计填报比实际打卡多 $absHours 小时，请核对已填日报。';
+    } else {
+      detail =
+          '累计填报比实际打卡多 $absHours 小时（≤ 0.20 小时），'
+          '将留待后续工作日少填抵扣。';
+    }
+    return MonthlyCarryoverSummary(
+      kind: MonthlyCarryoverKind.deficit,
+      carryover: carryover,
+      exceedsLimit: plan.exceedsGapLimit,
+      compactText: plan.exceedsGapLimit
+          ? '亏欠超限 -${absHours}h'
+          : '亏欠 -${absHours}h',
+      title: '$head均衡后亏欠 -$absHours 小时（多填）',
+      detail: detail,
+    );
+  }
+
   /// 生成超 0.20 小时差距警报文案，供整月弹窗、内联卡片、提醒与周报共用。
   static String gapAlertMessage(MonthlyReportPlan plan, {String? prefix}) {
     final head = prefix == null || prefix.isEmpty ? '警报：' : '$prefix 警报：';
     final capHint = plan.suggestions.isNotEmpty ? '已按单日 ±0.20 小时上限分配，' : '';
+    final absHours = formatHundredths(plan.carryover.abs());
     if (plan.carryover >= 0) {
-      return '$head$capHint均衡后仍剩余 ${formatHundredths(plan.carryover)} 小时'
-          '（超过 0.20 小时），请核对已填日报或由后续工作日继续补平。';
+      return '$head$capHint均衡后盈余 +$absHours 小时（少填，超过 0.20 小时），'
+          '实际打卡比累计填报多 $absHours 小时，请核对已填日报或由后续工作日继续多填补平。';
     }
-    return '$head$capHint均衡后仍欠缺（多填）${formatHundredths(plan.carryover.abs())} 小时'
-        '（超过 0.20 小时），请核对已填日报或由后续工作日继续抵扣。';
+    return '$head$capHint均衡后亏欠 -$absHours 小时（多填，超过 0.20 小时），'
+        '累计填报比实际打卡多 $absHours 小时，请核对已填日报或由后续工作日继续少填抵扣。';
   }
 
   /// 已经是百分之一小时的整数，直接格式化，避免再乘浮点数造成少一分。

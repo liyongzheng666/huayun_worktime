@@ -7,6 +7,7 @@ import '../services/weekly_report_plan_service.dart';
 import '../services/weekly_report_submit_service.dart';
 import '../services/work_log_submit_service.dart';
 import '../utils/date_helper.dart';
+import 'monthly_carryover_banner.dart';
 
 /// 汇总确认列出本次将写入的日期、内容及均衡工时。
 class WeeklyReportDialog {
@@ -221,7 +222,37 @@ class WeeklyReportDialog {
                   ),
                 ),
               ],
-              if (plan.gapWarnings.isNotEmpty) ...[
+              if (plan.carryoverSummaries.isNotEmpty) ...[
+                const SizedBox(height: 10),
+                if (plan.carryoverSummaries.any((s) => s.exceedsLimit))
+                  KeyedSubtree(
+                    key: const ValueKey('weekly-report-gap-alert'),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        for (var i = 0; i < plan.carryoverSummaries.length; i++)
+                          Padding(
+                            padding: EdgeInsets.only(top: i == 0 ? 0 : 8),
+                            child: MonthlyCarryoverBanner(
+                              key: ValueKey('weekly-report-carryover-$i'),
+                              summary: plan.carryoverSummaries[i],
+                              compact: true,
+                            ),
+                          ),
+                      ],
+                    ),
+                  )
+                else
+                  for (var i = 0; i < plan.carryoverSummaries.length; i++)
+                    Padding(
+                      padding: EdgeInsets.only(top: i == 0 ? 0 : 8),
+                      child: MonthlyCarryoverBanner(
+                        key: ValueKey('weekly-report-carryover-$i'),
+                        summary: plan.carryoverSummaries[i],
+                        compact: true,
+                      ),
+                    ),
+              ] else if (plan.gapWarnings.isNotEmpty) ...[
                 const SizedBox(height: 10),
                 Container(
                   key: const ValueKey('weekly-report-gap-alert'),

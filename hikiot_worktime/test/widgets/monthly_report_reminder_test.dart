@@ -100,11 +100,11 @@ void main() {
     await tester.pumpAndSettle();
   }
 
-  testWidgets('打开App按注入时钟的当月读取，只展示尾差，不自动打开对话框', (tester) async {
+  testWidgets('打开App按注入时钟的当月读取，只展示均衡后盈余，不自动打开对话框', (tester) async {
     await open(tester);
     expect(service.months, [service.now]);
     expect(find.text('月底填报核对'), findsOneWidget);
-    expect(find.textContaining('0.06 小时尾差'), findsOneWidget);
+    expect(find.textContaining('均衡后盈余 +0.06 小时（少填）'), findsOneWidget);
     expect(find.byType(AlertDialog), findsNothing);
     expect(find.text('原有页面'), findsOneWidget);
   });
@@ -174,7 +174,7 @@ void main() {
     );
     await key.currentState!.refresh();
     await tester.pumpAndSettle();
-    expect(find.textContaining('尚余 0.06 小时尾差'), findsOneWidget);
+    expect(find.textContaining('均衡后盈余 +0.06 小时（少填）'), findsOneWidget);
     expect(find.textContaining('月底不足 0.10 小时的部分可舍弃'), findsOneWidget);
   });
 
@@ -236,12 +236,12 @@ void main() {
     first.complete(snapshot());
     await tester.pumpAndSettle();
     expect(calls, 2);
-    expect(find.textContaining('0.06 小时尾差'), findsNothing);
+    expect(find.textContaining('均衡后盈余 +0.06 小时'), findsNothing);
     second.complete(snapshot(unavailableReason: '最新状态待同步'));
     await refresh;
     await tester.pumpAndSettle();
     expect(find.text('最新状态待同步'), findsOneWidget);
-    expect(find.textContaining('0.06 小时尾差'), findsNothing);
+    expect(find.textContaining('均衡后盈余 +0.06 小时'), findsNothing);
 
     final pending = Completer<MonthlyReportSnapshot>();
     service.respond = () => pending.future;

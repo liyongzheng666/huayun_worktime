@@ -300,4 +300,93 @@ void main() {
       }
     }
   });
+
+  test('describeCarryover 与 gapAlertMessage 按统一盈余/亏欠口径输出全部分支', () {
+    final balanced = MonthlyReportBalance.describeCarryover(
+      plan({'2026-11-01': 1000}, {'2026-11-01': 1000}),
+    );
+    expect(balanced.kind, MonthlyCarryoverKind.balanced);
+    expect(balanced.exceedsLimit, isFalse);
+    expect(balanced.compactText, '均衡已平衡');
+    expect(balanced.title, '均衡后已平衡 0.00 小时');
+
+    final smallSurplusPlan = plan(
+      {'2026-11-01': 1042, '2026-11-02': 1037, '2026-11-03': 1047},
+      {},
+    );
+    final smallSurplus = MonthlyReportBalance.describeCarryover(
+      smallSurplusPlan,
+      prefix: '2026-11',
+    );
+    expect(smallSurplus.kind, MonthlyCarryoverKind.surplus);
+    expect(smallSurplus.exceedsLimit, isFalse);
+    expect(smallSurplus.compactText, '盈余 +0.06h');
+    expect(smallSurplus.title, '2026-11 均衡后盈余 +0.06 小时（少填）');
+    expect(smallSurplus.detail, contains('先保留至后续工作日凑整补平'));
+
+    final monthEndSmallSurplus = MonthlyReportBalance.describeCarryover(
+      smallSurplusPlan,
+      isFinalMonthEnd: true,
+    );
+    expect(monthEndSmallSurplus.detail, contains('建议最终舍弃'));
+
+    final mediumSurplus = MonthlyReportBalance.describeCarryover(
+      plan({'2026-11-01': 1000, '2026-11-02': 1000}, {'2026-11-01': 965}),
+    );
+    expect(mediumSurplus.kind, MonthlyCarryoverKind.surplus);
+    expect(mediumSurplus.exceedsLimit, isFalse);
+    expect(mediumSurplus.compactText, '盈余 +0.15h');
+    expect(mediumSurplus.detail, contains('≤ 0.20 小时'));
+
+    final largeSurplusPlan = plan(
+      {'2026-11-01': 1000, '2026-11-02': 1000},
+      {'2026-11-01': 950},
+    );
+    final largeSurplus = MonthlyReportBalance.describeCarryover(
+      largeSurplusPlan,
+    );
+    expect(largeSurplus.kind, MonthlyCarryoverKind.surplus);
+    expect(largeSurplus.exceedsLimit, isTrue);
+    expect(largeSurplus.compactText, '盈余超限 +0.30h');
+    expect(largeSurplus.title, '均衡后盈余 +0.30 小时（少填）');
+    expect(
+      MonthlyReportBalance.gapAlertMessage(largeSurplusPlan, prefix: '2026-11'),
+      contains('均衡后盈余 +0.30 小时（少填，超过 0.20 小时）'),
+    );
+
+    final smallDeficitPlan = plan(
+      {'2026-11-01': 1000, '2026-11-02': 1000},
+      {'2026-11-01': 1032},
+    );
+    final smallDeficit = MonthlyReportBalance.describeCarryover(
+      smallDeficitPlan,
+    );
+    expect(smallDeficit.kind, MonthlyCarryoverKind.deficit);
+    expect(smallDeficit.exceedsLimit, isFalse);
+    expect(smallDeficit.compactText, '亏欠 -0.12h');
+    expect(smallDeficit.title, '均衡后亏欠 -0.12 小时（多填）');
+    expect(smallDeficit.detail, contains('留待后续工作日少填抵扣'));
+
+    final monthEndDeficit = MonthlyReportBalance.describeCarryover(
+      smallDeficitPlan,
+      isFinalMonthEnd: true,
+    );
+    expect(monthEndDeficit.detail, contains('已到月底核对时间'));
+
+    final largeDeficitPlan = plan(
+      {'2026-11-01': 1000, '2026-11-02': 1000},
+      {'2026-11-01': 1050},
+    );
+    final largeDeficit = MonthlyReportBalance.describeCarryover(
+      largeDeficitPlan,
+    );
+    expect(largeDeficit.kind, MonthlyCarryoverKind.deficit);
+    expect(largeDeficit.exceedsLimit, isTrue);
+    expect(largeDeficit.compactText, '亏欠超限 -0.30h');
+    expect(largeDeficit.title, '均衡后亏欠 -0.30 小时（多填）');
+    expect(
+      MonthlyReportBalance.gapAlertMessage(largeDeficitPlan, prefix: '2026-11'),
+      contains('均衡后亏欠 -0.30 小时（多填，超过 0.20 小时）'),
+    );
+  });
 }

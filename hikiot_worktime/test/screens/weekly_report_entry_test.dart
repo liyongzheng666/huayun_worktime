@@ -100,9 +100,9 @@ void main() {
         now: now,
         hoursByDate: {
           if (prevTuesdayKey.startsWith(DateHelper.formatMonth(month)))
-            prevTuesdayKey: 8.5,
+            prevTuesdayKey: 8.56,
           if (thisMondayKey.startsWith(DateHelper.formatMonth(month)))
-            thisMondayKey: 8.5,
+            thisMondayKey: 8.50,
         },
       );
     }
@@ -153,6 +153,9 @@ void main() {
     await tester.fling(find.byType(PageView), const Offset(300, 0), 1000);
     await tester.pumpAndSettle();
 
+    // 工作日志主界面「整月建议」胶囊副标题实时透出该月均衡后盈余信息。
+    expect(find.text('盈余 +0.06h'), findsOneWidget);
+
     await tester.tap(find.byKey(const ValueKey('work-log-weekly-submit-action')));
     await tester.pumpAndSettle();
 
@@ -166,6 +169,7 @@ void main() {
       ),
       findsOneWidget,
     );
+    expect(find.textContaining('均衡后盈余 +0.06 小时（少填）'), findsOneWidget);
     expect(find.textContaining('上一周任务标题'), findsOneWidget);
     expect(find.textContaining('当周任务标题'), findsNothing);
     expect(tester.takeException(), isNull);

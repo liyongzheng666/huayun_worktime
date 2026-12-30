@@ -31,6 +31,7 @@ class WeeklyReportPlan {
     this.snapshotsByMonth = const {},
     this.blockingAnomalies = const [],
     this.gapWarnings = const [],
+    this.carryoverSummaries = const [],
     this.excludedTodayReason,
   });
 
@@ -46,6 +47,9 @@ class WeeklyReportPlan {
 
   /// 均衡后存在超 0.20 小时结转差距时的警报文案（不阻塞提交，由用户确认）。
   final List<String> gapWarnings;
+
+  /// 本次涉及月份在均衡后的盈余 / 亏欠 / 已平衡明确摘要（无论是否超限均生成）。
+  final List<MonthlyCarryoverSummary> carryoverSummaries;
 
   /// 当前周包含今天且今天打卡未完成被自动跳过时的提示说明。
   final String? excludedTodayReason;
@@ -149,6 +153,7 @@ class WeeklyReportPlanService {
       final rows = <WeeklyReportRow>[];
       final missing = <String>[];
       final gapWarnings = <String>[];
+      final carryoverSummaries = <MonthlyCarryoverSummary>[];
       final todayInWeek = !today.isBefore(start) && !today.isAfter(end);
       String? excludedTodayReason;
       for (final snapshot in snapshots.values) {
@@ -197,10 +202,19 @@ class WeeklyReportPlanService {
           );
           monthHasRows = true;
         }
-        if (monthHasRows && plan.exceedsGapLimit) {
-          gapWarnings.add(
-            MonthlyReportBalance.gapAlertMessage(plan, prefix: monthKey),
+        if (monthHasRows) {
+          carryoverSummaries.add(
+            MonthlyReportBalance.describeCarryover(
+              plan,
+              isFinalMonthEnd: snapshot.isFinalMonthEnd,
+              prefix: monthKey,
+            ),
           );
+          if (plan.exceedsGapLimit) {
+            gapWarnings.add(
+              MonthlyReportBalance.gapAlertMessage(plan, prefix: monthKey),
+            );
+          }
         }
       }
       if (missing.isNotEmpty) {
@@ -213,6 +227,7 @@ class WeeklyReportPlanService {
         rows: List.unmodifiable(rows),
         snapshotsByMonth: Map.unmodifiable(snapshots),
         gapWarnings: List.unmodifiable(gapWarnings),
+        carryoverSummaries: List.unmodifiable(carryoverSummaries),
         excludedTodayReason: excludedTodayReason,
       );
     } catch (_) {

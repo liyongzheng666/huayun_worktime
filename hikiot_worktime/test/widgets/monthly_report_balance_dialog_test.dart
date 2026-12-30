@@ -128,7 +128,8 @@ void main() {
       ),
       selectedDate: '2026-11-01',
     );
-    expect(find.text('-1.00 小时'), findsOneWidget);
+    expect(find.text('均衡后亏欠（多填）'), findsOneWidget);
+    expect(find.text('-1.00 小时'), findsNWidgets(2));
     expect(find.textContaining('未填日期无法继续抵扣'), findsOneWidget);
     expect(find.textContaining('手动编辑已填日报'), findsOneWidget);
     expect(find.byType(FilledButton), findsNothing);
@@ -178,7 +179,7 @@ void main() {
       find.byKey(const ValueKey('monthly-balance-gap-alert')),
       findsOneWidget,
     );
-    expect(find.textContaining('欠缺（多填）0.30 小时'), findsOneWidget);
+    expect(find.textContaining('均衡后亏欠 -0.30 小时（多填）'), findsOneWidget);
     expect(find.text('建议 9.80'), findsOneWidget);
     await tester.tap(find.text('采用 2026-11-02 建议'));
     await tester.pumpAndSettle();
@@ -228,15 +229,20 @@ void main() {
     expect(find.byType(FilledButton), findsNothing);
   });
 
-  testWidgets('月底前保留尾差，月底预览提示最终舍弃不足步长部分', (tester) async {
+  testWidgets('月底前保留盈余提示，月底预览提示最终舍弃不足步长部分', (tester) async {
     const actual = {'2026-11-01': 1042, '2026-11-02': 1037, '2026-11-03': 1047};
     await _open(tester, _snapshot(actual: actual));
-    expect(find.textContaining('尾差 0.06 小时先保留'), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey('monthly-balance-carryover-card')),
+      findsOneWidget,
+    );
+    expect(find.text('均衡后盈余 +0.06 小时（少填）'), findsOneWidget);
+    expect(find.textContaining('先保留至后续工作日凑整补平'), findsOneWidget);
     await tester.tap(find.text('关闭'));
     await tester.pumpAndSettle();
 
     await _open(tester, _snapshot(actual: actual, monthEnd: true));
-    expect(find.textContaining('尾差 0.06 小时不足 0.10 小时'), findsOneWidget);
+    expect(find.text('均衡后盈余 +0.06 小时（少填）'), findsOneWidget);
     expect(find.textContaining('建议最终舍弃'), findsOneWidget);
   });
 
@@ -330,7 +336,7 @@ void main() {
                       ),
                     ],
                     gapWarnings: const [
-                      '2026-11 警报：已按单日 ±0.20 小时上限分配，均衡后仍欠缺（多填）0.30 小时（超过 0.20 小时），请核对已填日报或由后续工作日继续抵扣。',
+                      '2026-11 警报：已按单日 ±0.20 小时上限分配，均衡后亏欠 -0.30 小时（多填，超过 0.20 小时），累计填报比实际打卡多 0.30 小时，请核对已填日报或由后续工作日继续少填抵扣。',
                     ],
                   ),
                   constantsByProject: const {
@@ -352,5 +358,73 @@ void main() {
     await tester.tap(find.text('确认填报 1 份'));
     await tester.pumpAndSettle();
     expect(weeklyConfirmed, isTrue);
+  });
+
+  testWidgets('周报确认弹窗在未超 0.20 小时时也明确展示盈余/亏欠卡片且窄屏大字无溢出', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(320, 900));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final plan = MonthlyReportBalance.calculate(
+      actualByDate: const {'2026-11-01': 1000, '2026-11-02': 1000},
+      reportedByDate: const {'2026-11-01': 1032},
+    );
+    final summary = MonthlyReportBalance.describeCarryover(
+      plan,
+      prefix: '2026-11',
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        builder: (context, child) => MediaQuery(
+          data: MediaQuery.of(
+            context,
+          ).copyWith(textScaler: const TextScaler.linear(2)),
+          child: child!,
+        ),
+        home: Builder(
+          builder: (context) => Scaffold(
+            body: ElevatedButton(
+              onPressed: () async {
+                await WeeklyReportDialog.confirm(
+                  context: context,
+                  plan: WeeklyReportPlan(
+                    start: DateTime(2026, 11, 2),
+                    end: DateTime(2026, 11, 8),
+                    rows: const [
+                      WeeklyReportRow(
+                        entry: WorkLogEntry(
+                          date: '2026-11-02',
+                          projectName: '项目A',
+                          workType: '研发',
+                          stage: '开发',
+                          activity: '编码',
+                          title: '日报',
+                          content: '内容',
+                        ),
+                        actual: 1000,
+                        suggested: 980,
+                      ),
+                    ],
+                    carryoverSummaries: [summary],
+                  ),
+                  constantsByProject: const {
+                    '项目A': {'projectName': '项目A', 'auditorName': '审核人'},
+                  },
+                );
+              },
+              child: const Text('打开周报'),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('打开周报'));
+    await tester.pumpAndSettle();
+    expect(
+      find.byKey(const ValueKey('weekly-report-carryover-0')),
+      findsOneWidget,
+    );
+    expect(find.byKey(const ValueKey('weekly-report-gap-alert')), findsNothing);
+    expect(find.text('2026-11 均衡后亏欠 -0.12 小时（多填）'), findsOneWidget);
+    expect(find.textContaining('留待后续工作日少填抵扣'), findsOneWidget);
+    expect(tester.takeException(), isNull);
   });
 }

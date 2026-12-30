@@ -330,11 +330,11 @@ class MonthlyReportReminderState extends State<MonthlyReportReminder>
       return MonthlyReportBalance.gapAlertMessage(plan);
     }
     if (plan.problem == null && plan.suggestions.values.contains(0)) {
-      final remainder = plan.remainder > 0
-          ? '尚余 ${format(plan.remainder)} 小时尾差，月底不足 0.10 小时的部分可舍弃。'
+      final extra = plan.carryover > 0
+          ? '均衡后盈余 +${format(plan.carryover)} 小时（少填），月底不足 0.10 小时的部分可舍弃。'
           : '';
       return '部分未填日期建议为 0.00 小时，请核对已填日志；'
-          '无需提交零工时日志。$remainder';
+          '无需提交零工时日志。$extra';
     }
     return switch (plan.problem) {
       MonthlyReportProblem.overReported =>
@@ -346,13 +346,13 @@ class MonthlyReportReminderState extends State<MonthlyReportReminder>
       MonthlyReportProblem.capacityExceeded =>
         '待分配 ${format(plan.remainingTotal)} 小时超出未填日期可容纳的工时，'
             '请手动核对并编辑已填日志。',
-      null =>
-        plan.carryover < 0
-            ? '本月已填比实际多 ${format(plan.carryover.abs())} 小时，请核对已填日志。'
-            : plan.carryover >= 10
-            ? '本月尚余 ${format(plan.carryover)} 小时未分配，请核对未填日期或已填日志。'
-            : '本月尚余 ${format(plan.carryover)} 小时尾差。'
-                  '月底可凑整，剩余不足 0.10 小时可舍弃。',
+      null => () {
+        final summary = MonthlyReportBalance.describeCarryover(
+          plan,
+          isFinalMonthEnd: snapshot.isFinalMonthEnd,
+        );
+        return '${summary.title}。${summary.detail}';
+      }(),
     };
   }
 

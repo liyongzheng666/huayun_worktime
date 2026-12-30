@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../models/monthly_report_balance.dart';
 import '../services/monthly_report_balance_service.dart';
 import '../utils/date_helper.dart';
+import 'monthly_carryover_banner.dart';
 
 /// 月底明确核对实际总额与华天已填总额，只返回用户已核对的有效快照。
 class MonthEndReportReviewDialog {
@@ -205,8 +206,22 @@ class _MonthEndReportReviewState extends State<_MonthEndReportReview> {
                       '月度工时尚未完整确认，请同步考勤与华天工时后核对',
                   style: TextStyle(color: Theme.of(context).colorScheme.error),
                 )
-              else
-                Text(_nextAction(plan)),
+              else ...[
+                if (plan.problem == null) ...[
+                  MonthlyCarryoverBanner(
+                    summary: MonthlyReportBalance.describeCarryover(
+                      plan,
+                      isFinalMonthEnd: _snapshot.isFinalMonthEnd,
+                    ),
+                    compact: true,
+                  ),
+                  if (!plan.exceedsGapLimit) ...[
+                    const SizedBox(height: 8),
+                    Text(_nextAction(plan)),
+                  ],
+                ] else
+                  Text(_nextAction(plan)),
+              ],
               const SizedBox(height: 12),
               Text(
                 '请核对原始考勤与华天记录。此处只确认查看结果，工时调整仍在原填报流程中操作。',

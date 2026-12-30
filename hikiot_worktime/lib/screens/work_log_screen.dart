@@ -11,6 +11,7 @@ import '../core/theme/legacy_theme_colors.dart';
 import '../core/theme/theme.dart';
 import '../models/attendance_anomaly.dart';
 import '../models/boss_report_status.dart';
+import '../models/monthly_report_balance.dart';
 import '../models/today_wrap_up.dart';
 import '../services/attendance_baseline_service.dart';
 import '../services/boss_credentials_service.dart';
@@ -82,6 +83,8 @@ class WorkLogScreenState extends State<WorkLogScreen> {
   bool _bossRefreshing = false;
   bool _bossUnavailable = false;
   bool _balanceLoading = false;
+  MonthlyCarryoverSummary? _monthlyCarryoverSummary;
+  int _balanceSummarySeq = 0;
   int _bossReadSeq = 0;
   int _bossQuerySeq = 0;
   final GlobalKey<WeekStripState> _weekStripKey = GlobalKey();
@@ -201,6 +204,44 @@ class WorkLogScreenState extends State<WorkLogScreen> {
     if (!mounted || !widget.isActive) return;
     _weekStripKey.currentState?.refresh();
     unawaited(_readReportedHours());
+    unawaited(_refreshMonthlyCarryoverSummary());
+  }
+
+  /// 仅读本地缓存更新「整月建议」胶囊的均衡后盈余/亏欠摘要，不发起网络请求。
+  Future<void> _refreshMonthlyCarryoverSummary() async {
+    final seq = ++_balanceSummarySeq;
+    final date = _selectedDate;
+    final monthKey = DateHelper.formatMonth(date);
+    try {
+      final service =
+          widget.monthlyBalanceService ?? MonthlyReportBalanceService();
+      final snapshot = await service.load(date);
+      if (!mounted ||
+          seq != _balanceSummarySeq ||
+          DateHelper.formatMonth(_selectedDate) != monthKey) {
+        return;
+      }
+      final next = snapshot.isReady
+          ? MonthlyReportBalance.describeCarryover(
+              snapshot.plan!,
+              isFinalMonthEnd: snapshot.isFinalMonthEnd,
+            )
+          : null;
+      if (_monthlyCarryoverSummary?.compactText != next?.compactText ||
+          _monthlyCarryoverSummary?.kind != next?.kind ||
+          _monthlyCarryoverSummary?.exceedsLimit != next?.exceedsLimit) {
+        setState(() => _monthlyCarryoverSummary = next);
+      }
+    } catch (_) {
+      if (!mounted ||
+          seq != _balanceSummarySeq ||
+          DateHelper.formatMonth(_selectedDate) != monthKey) {
+        return;
+      }
+      if (_monthlyCarryoverSummary != null) {
+        setState(() => _monthlyCarryoverSummary = null);
+      }
+    }
   }
 
   Future<void> _readReportedHours() async {
@@ -319,6 +360,9 @@ class WorkLogScreenState extends State<WorkLogScreen> {
     // 固定本次要加载的日期：等待期间用户可能又翻了一页
     final date = _selectedDate;
     final switchedDate = _draft?.date != DateHelper.formatDate(date);
+    final switchedMonth =
+        _draft != null &&
+        !_draft!.date.startsWith(DateHelper.formatMonth(date));
     if (switchedDate) {
       _reportedHours = null;
       _reportedConfirmed = false;
@@ -327,6 +371,7 @@ class WorkLogScreenState extends State<WorkLogScreen> {
       _submittedObjectId = null;
       _submittedRecord = null;
       _currentAnomaly = null;
+      if (switchedMonth) _monthlyCarryoverSummary = null;
     }
 
     try {
@@ -351,6 +396,7 @@ class WorkLogScreenState extends State<WorkLogScreen> {
       });
       unawaited(_refreshCurrentDayAnomaly(date, seq));
       unawaited(_readReportedHours());
+      unawaited(_refreshMonthlyCarryoverSummary());
       if (queryBoss) {
         unawaited(refreshBossHoursSilently(date: date, force: forceBoss));
       }
@@ -1685,6 +1731,17 @@ class WorkLogScreenState extends State<WorkLogScreen> {
           !DateHelper.isSameDay(date, _selectedDate)) {
         return;
       }
+      final nextSummary = snapshot.isReady
+          ? MonthlyReportBalance.describeCarryover(
+              snapshot.plan!,
+              isFinalMonthEnd: snapshot.isFinalMonthEnd,
+            )
+          : null;
+      if (_monthlyCarryoverSummary?.compactText != nextSummary?.compactText ||
+          _monthlyCarryoverSummary?.kind != nextSummary?.kind ||
+          _monthlyCarryoverSummary?.exceedsLimit != nextSummary?.exceedsLimit) {
+        setState(() => _monthlyCarryoverSummary = nextSummary);
+      }
       await MonthlyReportBalanceDialog.show(
         context: context,
         snapshot: snapshot,
@@ -1868,6 +1925,20 @@ class WorkLogScreenState extends State<WorkLogScreen> {
 
   /// 方案 B 快捷双胶囊条：整月建议 + 批量填本周，一眼可见且不挤占底栏。
   Widget _buildQuickActionsRow({required bool busy}) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final dark = theme.brightness == Brightness.dark;
+    final carryover = _monthlyCarryoverSummary;
+    final Color? carryoverColor = carryover == null
+        ? null
+        : carryover.exceedsLimit
+        ? colors.error
+        : switch (carryover.kind) {
+            MonthlyCarryoverKind.balanced => null,
+            MonthlyCarryoverKind.surplus => colors.primary,
+            MonthlyCarryoverKind.deficit =>
+              dark ? const Color(0xFFFFB74D) : const Color(0xFFE65100),
+          };
     return Row(
       children: [
         Expanded(
@@ -1875,7 +1946,8 @@ class WorkLogScreenState extends State<WorkLogScreen> {
             key: const ValueKey('work-log-monthly-balance-action'),
             icon: Icons.balance_outlined,
             title: '整月建议',
-            subtitle: '余额与配平',
+            subtitle: carryover?.compactText ?? '余额与配平',
+            subtitleColor: carryoverColor,
             loading: _balanceLoading,
             onTap: _balanceLoading ? null : _previewMonthlyBalance,
           ),

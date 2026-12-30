@@ -4,6 +4,7 @@ import '../models/attendance_anomaly.dart';
 import '../models/monthly_report_balance.dart';
 import '../services/monthly_report_balance_service.dart';
 import '../utils/date_helper.dart';
+import 'monthly_carryover_banner.dart';
 
 /// 月度填报建议只作预览；返回的整数仍需调用方复核并交给原提交确认流程。
 class MonthlyReportBalanceDialog {
@@ -73,7 +74,7 @@ class _MonthlyReportBalanceDialogBody extends StatelessWidget {
               const SizedBox(height: 12),
               const Text(
                 '已填日报的多报、少报计入待填预算，未填日期按 0.10 小时分配，'
-                '单日偏差限 ±0.20 小时，余差或欠缺由后续日期补平。',
+                '单日偏差限 ±0.20 小时，均衡后的盈余或亏欠由后续工作日补平/抵扣。',
               ),
               if (ready && snapshot.excludedToday) ...[
                 const SizedBox(height: 8),
@@ -161,59 +162,25 @@ class _MonthlyReportBalanceDialogBody extends StatelessWidget {
                   )
                 else
                   const Text('本次建议：需手工核对'),
-                if (plan.carryover >= 0 && plan.carryover < 10)
-                  _total('尾差', plan.carryover)
-                else if (plan.carryover >= 10)
-                  _total('剩余待补', plan.carryover)
+                if (plan.carryover > 0)
+                  _total('均衡后盈余（少填）', plan.carryover, signedPrefix: '+')
+                else if (plan.carryover < 0)
+                  _total('均衡后亏欠（多填）', plan.carryover.abs(), signedPrefix: '-')
                 else
-                  _total('欠缺（多填待抵扣）', plan.carryover.abs()),
+                  _total('均衡后差额', 0),
                 const SizedBox(height: 10),
                 if (plan.problem != null)
                   _notice(context, _problemText(plan.problem!))
-                else if (plan.exceedsGapLimit)
-                  _alertBanner(
-                    context,
-                    MonthlyReportBalance.gapAlertMessage(plan),
-                  )
-                else if (plan.carryover > 0)
-                  if (snapshot.isFinalMonthEnd && plan.carryover < 10)
-                    _notice(
-                      context,
-                      '已到月底核对时间。尾差 '
-                      '${_hours(plan.carryover)} 小时不足 0.10 小时，'
-                      '建议最终舍弃。',
-                    )
-                  else if (snapshot.isFinalMonthEnd)
-                    _notice(
-                      context,
-                      '已到月底核对时间。仍有 '
-                      '${_hours(plan.carryover)} 小时未分配，'
-                      '请核对未填日期或已填日报。',
-                    )
-                  else if (plan.carryover < 10)
-                    _notice(
-                      context,
-                      '尾差 ${_hours(plan.carryover)} 小时先保留，'
-                      '到本月最后一个工作日再核对；当前建议未计入这部分。',
-                    )
-                  else
-                    Text(
-                      '结余 ${_hours(plan.carryover)} 小时（在 0.20 小时以内），'
-                      '将留待后续工作日自动补平。',
-                    )
-                else if (plan.carryover < 0)
-                  snapshot.isFinalMonthEnd
-                      ? _notice(
-                          context,
-                          '已到月底核对时间。已填比实际多 '
-                          '${_hours(plan.carryover.abs())} 小时，请核对已填日报。',
-                        )
-                      : Text(
-                          '暂多填 ${_hours(plan.carryover.abs())} 小时（在 0.20 小时以内），'
-                          '将留待后续工作日自动抵扣。',
-                        )
                 else
-                  const Text('本次建议没有尾差。'),
+                  MonthlyCarryoverBanner(
+                    key: plan.exceedsGapLimit
+                        ? const ValueKey('monthly-balance-gap-alert')
+                        : const ValueKey('monthly-balance-carryover-card'),
+                    summary: MonthlyReportBalance.describeCarryover(
+                      plan,
+                      isFinalMonthEnd: snapshot.isFinalMonthEnd,
+                    ),
+                  ),
                 if (plan.pendingActual.isNotEmpty) ...[
                   const SizedBox(height: 16),
                   Text('未填日期', style: Theme.of(context).textTheme.titleSmall),
@@ -261,12 +228,12 @@ class _MonthlyReportBalanceDialogBody extends StatelessWidget {
     );
   }
 
-  Widget _total(String label, int value) => Padding(
+  Widget _total(String label, int value, {String signedPrefix = ''}) => Padding(
     padding: const EdgeInsets.symmetric(vertical: 3),
     child: Wrap(
       spacing: 12,
       runSpacing: 2,
-      children: [Text(label), Text('${_hours(value)} 小时')],
+      children: [Text(label), Text('$signedPrefix${_hours(value)} 小时')],
     ),
   );
 
@@ -310,34 +277,6 @@ class _MonthlyReportBalanceDialogBody extends StatelessWidget {
       style: TextStyle(color: Theme.of(context).colorScheme.error),
     ),
   );
-
-  Widget _alertBanner(BuildContext context, String message) {
-    final colors = Theme.of(context).colorScheme;
-    return Container(
-      key: const ValueKey('monthly-balance-gap-alert'),
-      width: double.infinity,
-      margin: const EdgeInsets.symmetric(vertical: 6),
-      padding: const EdgeInsets.all(10),
-      decoration: BoxDecoration(
-        color: colors.errorContainer,
-        border: Border.all(color: colors.error),
-        borderRadius: BorderRadius.circular(8),
-      ),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Icon(Icons.warning_amber_rounded, size: 18, color: colors.error),
-          const SizedBox(width: 8),
-          Expanded(
-            child: Text(
-              message,
-              style: TextStyle(color: colors.onErrorContainer),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
 
   static String _hours(int value) =>
       MonthlyReportBalance.formatHundredths(value);

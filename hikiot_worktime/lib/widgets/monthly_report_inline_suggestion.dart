@@ -6,6 +6,7 @@ import '../models/monthly_report_balance.dart';
 import '../services/monthly_report_balance_service.dart';
 import '../services/storage_service.dart';
 import '../utils/date_helper.dart';
+import 'monthly_carryover_banner.dart';
 
 /// 填报工时旁直接展示所选日期的整月分配结果；明确采用后才交给原确认框。
 class MonthlyReportInlineSuggestion extends StatefulWidget {
@@ -235,44 +236,40 @@ class _MonthlyReportInlineSuggestionState
                   style: Theme.of(context).textTheme.titleMedium,
                 ),
               const SizedBox(height: 6),
-              Wrap(
-                spacing: 12,
-                runSpacing: 4,
-                children: [
-                  Text('本月实际 ${_hours(plan.actualTotal)} 小时'),
-                  Text('已填 ${_hours(plan.reportedTotal)} 小时'),
-                  Text('待分配 ${_hours(plan.remainingTotal)} 小时'),
-                  Text(
-                    plan.carryover >= 0
-                        ? '尾差 ${_hours(plan.carryover)} 小时'
-                        : '欠缺 ${_hours(plan.carryover.abs())} 小时',
-                  ),
-                ],
+              Builder(
+                builder: (_) {
+                  final carryoverSummary =
+                      MonthlyReportBalance.describeCarryover(
+                        plan,
+                        isFinalMonthEnd: snapshot.isFinalMonthEnd,
+                      );
+                  return Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Wrap(
+                        spacing: 12,
+                        runSpacing: 4,
+                        children: [
+                          Text('本月实际 ${_hours(plan.actualTotal)} 小时'),
+                          Text('已填 ${_hours(plan.reportedTotal)} 小时'),
+                          Text('待分配 ${_hours(plan.remainingTotal)} 小时'),
+                          Text(carryoverSummary.compactText),
+                        ],
+                      ),
+                      if (plan.problem == null) ...[
+                        const SizedBox(height: 6),
+                        MonthlyCarryoverBanner(
+                          key: plan.exceedsGapLimit
+                              ? const ValueKey('monthly-inline-gap-alert')
+                              : const ValueKey('monthly-inline-carryover-card'),
+                          summary: carryoverSummary,
+                          compact: true,
+                        ),
+                      ],
+                    ],
+                  );
+                },
               ),
-              if (plan.problem == null && plan.exceedsGapLimit) ...[
-                const SizedBox(height: 6),
-                Text(
-                  MonthlyReportBalance.gapAlertMessage(plan),
-                  key: const ValueKey('monthly-inline-gap-alert'),
-                  style: TextStyle(
-                    color: Theme.of(context).colorScheme.error,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-              ] else if (plan.problem == null && plan.carryover > 0)
-                Text(
-                  snapshot.isFinalMonthEnd && plan.carryover < 10
-                      ? '月底核对：剩余不足 0.10 小时的尾差可最终舍弃。'
-                      : plan.carryover >= 10
-                      ? '结余 ${_hours(plan.carryover)} 小时（≤0.20 小时），将留待后续工作日补平。'
-                      : '尾差先保留，到本月最后一个工作日再核对。',
-                )
-              else if (plan.problem == null && plan.carryover < 0)
-                Text(
-                  snapshot.isFinalMonthEnd
-                      ? '月底核对：已填比实际多 ${_hours(plan.carryover.abs())} 小时，请核对已填日报。'
-                      : '暂多填 ${_hours(plan.carryover.abs())} 小时（≤0.20 小时），将留待后续工作日抵扣。',
-                ),
             ],
             const SizedBox(height: 6),
             const Text(
