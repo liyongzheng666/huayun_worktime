@@ -225,7 +225,7 @@ void main() {
         },
       );
       await storage.saveWorkLogEntries({
-        for (final d in ['2026-09-08', '2026-09-09'])
+        for (final d in ['2026-09-08', '2026-09-09', '2026-09-10'])
           d: WorkLogEntry(
             date: d,
             projectName: '项目A',
@@ -277,6 +277,10 @@ void main() {
 
       final readyWeek = await weeklyService.load();
       expect(readyWeek.blockedReason, isNull);
+      expect(
+        readyWeek.rows.map((r) => r.entry.date).toList(),
+        ['2026-09-08', '2026-09-09', '2026-09-10'],
+      );
       expect(
         readyWeek.rows
             .firstWhere((r) => r.entry.date == '2026-09-08')

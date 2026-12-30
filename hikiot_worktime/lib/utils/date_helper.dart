@@ -72,6 +72,18 @@ class DateHelper {
     return a.year == b.year && a.month == b.month && a.day == b.day;
   }
 
+  /// 获取指定日期所在自然周的周一（本地 00:00）。
+  static DateTime mondayOf(DateTime date) {
+    final d = DateTime(date.year, date.month, date.day);
+    return DateTime(d.year, d.month, d.day - (d.weekday - 1));
+  }
+
+  /// 获取指定日期所在自然周的周日（本地 00:00）。
+  static DateTime sundayOf(DateTime date) {
+    final monday = mondayOf(date);
+    return DateTime(monday.year, monday.month, monday.day + 6);
+  }
+
   /// 判断打卡时间是否落在跨天提醒窗口内。
   ///
   /// 窗口为 00:00 之后、跨天提醒截止时间之前；用于提醒用户手动调整工时。

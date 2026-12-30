@@ -16,7 +16,7 @@ class WeeklyReportDialog {
       showDialog<void>(
         context: context,
         builder: (dialogContext) => AlertDialog(
-          title: const Text('近一周日报'),
+          title: const Text('本周日报'),
           content: Text(message),
           actions: [
             TextButton(
@@ -195,7 +195,7 @@ class WeeklyReportDialog {
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (dialogContext) => AlertDialog(
-        title: const Text('核对近一周日报'),
+        title: const Text('核对本周日报'),
         scrollable: true,
         content: SizedBox(
           width: 420,
@@ -212,6 +212,15 @@ class WeeklyReportDialog {
                 '${MonthlyReportBalance.formatHundredths(total)} 小时',
                 style: Theme.of(dialogContext).textTheme.titleSmall,
               ),
+              if (plan.excludedTodayReason case final excludedReason?) ...[
+                const SizedBox(height: 6),
+                Text(
+                  excludedReason,
+                  style: Theme.of(dialogContext).textTheme.bodySmall?.copyWith(
+                    color: Theme.of(dialogContext).colorScheme.onSurfaceVariant,
+                  ),
+                ),
+              ],
               if (plan.gapWarnings.isNotEmpty) ...[
                 const SizedBox(height: 10),
                 Container(

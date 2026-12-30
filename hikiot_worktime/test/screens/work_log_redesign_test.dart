@@ -102,6 +102,8 @@ void main() {
     );
     expect(find.text('整月建议'), findsOneWidget);
     expect(find.text('批量填本周'), findsOneWidget);
+    expect(find.text('当前周均衡补填'), findsOneWidget);
+    expect(find.text('近一周均衡补填'), findsNothing);
 
     expect(find.text('9.60'), findsOneWidget);
     expect(find.text('上班 09:02 · 下班 19:38'), findsOneWidget);

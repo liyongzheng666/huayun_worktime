@@ -77,10 +77,7 @@ class WeekStripState extends State<WeekStrip> {
     super.dispose();
   }
 
-  static DateTime _mondayOf(DateTime date) {
-    final d = DateTime(date.year, date.month, date.day);
-    return d.subtract(Duration(days: d.weekday - 1));
-  }
+  static DateTime _mondayOf(DateTime date) => DateHelper.mondayOf(date);
 
   static bool _isSameDay(DateTime a, DateTime b) =>
       a.year == b.year && a.month == b.month && a.day == b.day;
@@ -149,7 +146,7 @@ class WeekStripState extends State<WeekStrip> {
   Widget _buildHeader() {
     final colors = Theme.of(context).colorScheme;
     final monday = _mondayOf(widget.selectedDate);
-    final sunday = monday.add(const Duration(days: 6));
+    final sunday = DateHelper.sundayOf(widget.selectedDate);
     final isThisWeek = _isSameDay(monday, _mondayOf(DateHelper.getWorkDate()));
 
     return Padding(

@@ -28,10 +28,10 @@ class WeeklyReportPlan {
     this.scope,
     this.rows = const [],
     this.blockedReason,
-    this.earlierDate,
     this.snapshotsByMonth = const {},
     this.blockingAnomalies = const [],
     this.gapWarnings = const [],
+    this.excludedTodayReason,
   });
 
   final DateTime start;
@@ -39,7 +39,6 @@ class WeeklyReportPlan {
   final String? scope;
   final List<WeeklyReportRow> rows;
   final String? blockedReason;
-  final DateTime? earlierDate;
   final Map<String, MonthlyReportSnapshot> snapshotsByMonth;
 
   /// 拦截本次周报的未处理问题日期清单，供弹窗直接纠偏或确认。
@@ -47,9 +46,12 @@ class WeeklyReportPlan {
 
   /// 均衡后存在超 0.20 小时结转差距时的警报文案（不阻塞提交，由用户确认）。
   final List<String> gapWarnings;
+
+  /// 当前周包含今天且今天打卡未完成被自动跳过时的提示说明。
+  final String? excludedTodayReason;
 }
 
-/// 检查较早漏报后，取前七个自然日内的逐日月度均衡建议。
+/// 按页面当前选中的自然周（周一至周日），取该周内的逐日月度均衡建议。
 class WeeklyReportPlanService {
   WeeklyReportPlanService({
     StorageService? storage,
@@ -65,27 +67,33 @@ class WeeklyReportPlanService {
   final MonthlyReportBalanceService _balance;
 
   Future<WeeklyReportPlan> load({
+    DateTime? targetDate,
     Future<void> Function(DateTime month)? refreshMonth,
   }) async {
     final today = DateHelper.getWorkDate(now: _balance.now);
-    final start = DateTime(today.year, today.month, today.day - 7);
-    final end = DateTime(today.year, today.month, today.day - 1);
+    final anchor = DateHelper.getWorkDate(now: targetDate ?? today);
+    final start = DateHelper.mondayOf(anchor);
+    final end = DateHelper.sundayOf(anchor);
     final startKey = DateHelper.formatDate(start);
-    final endKey = DateHelper.formatDate(end);
     String? scope;
 
     WeeklyReportPlan blocked(
       String reason, {
-      DateTime? earlier,
       List<AttendanceAnomaly> anomalies = const [],
     }) => WeeklyReportPlan(
       start: start,
       end: end,
       scope: scope,
       blockedReason: reason,
-      earlierDate: earlier,
       blockingAnomalies: List.unmodifiable(anomalies),
     );
+
+    if (start.isAfter(today)) {
+      return blocked('当前所选周尚未开始，暂不能批量填报');
+    }
+
+    final effectiveEnd = end.isAfter(today) ? today : end;
+    final effectiveEndKey = DateHelper.formatDate(effectiveEnd);
 
     try {
       final authRevision = await _storage.loadAuthRevision();
@@ -101,25 +109,12 @@ class WeeklyReportPlanService {
           authRevision == await _storage.loadAuthRevision();
 
       final entries = await _repository.loadAll();
-      final cachedMonths = await _storage.loadCachedAttendanceMonths(team);
-      final candidates = {
-        DateHelper.formatMonth(start),
-        DateHelper.formatMonth(end),
-        ...cachedMonths,
-        for (final date in entries.keys)
-          if (date.length == 10 && date.compareTo(endKey) <= 0)
-            date.substring(0, 7),
-      };
-      final months = <DateTime>[];
-      for (final key in candidates) {
-        final month = DateTime.tryParse('$key-01');
-        if (month != null &&
-            DateHelper.formatMonth(month) == key &&
-            !month.isAfter(end)) {
-          months.add(month);
-        }
-      }
-      months.sort();
+      final months = <DateTime>[
+        DateTime(start.year, start.month),
+        if (effectiveEnd.year != start.year ||
+            effectiveEnd.month != start.month)
+          DateTime(effectiveEnd.year, effectiveEnd.month),
+      ];
 
       final snapshots = <String, MonthlyReportSnapshot>{};
       for (final month in months) {
@@ -128,25 +123,11 @@ class WeeklyReportPlanService {
         if (!await sameContext()) {
           return blocked('核对期间日期或账号已变化，请重新生成周计划');
         }
-        final snapshot = await _balance.loadCompleted(month, through: end);
+        final snapshot = await _balance.load(month);
         if (!snapshot.isReady) {
           return blocked(
             '$monthKey：${snapshot.unavailableReason ?? '考勤和华天工时尚未核对完成'}',
             anomalies: snapshot.unhandledAnomalies,
-          );
-        }
-        final earlier = snapshot.plan!.pendingActual.keys.firstWhere(
-          (date) => date.compareTo(startKey) < 0,
-          orElse: () => '',
-        );
-        if (earlier.isNotEmpty) {
-          if (!await sameContext() ||
-              snapshot.bossRevision != StorageService.bossHoursRevision) {
-            return blocked('核对期间数据已变化，请重新生成周计划');
-          }
-          return blocked(
-            '请先补填 $earlier 所在的一周',
-            earlier: DateTime.parse(earlier),
           );
         }
         snapshots[monthKey] = snapshot;
@@ -157,10 +138,7 @@ class WeeklyReportPlanService {
       for (final month in months) {
         final monthKey = DateHelper.formatMonth(month);
         if (snapshots[monthKey]!.bossRevision != revision) {
-          snapshots[monthKey] = await _balance.loadCompleted(
-            month,
-            through: end,
-          );
+          snapshots[monthKey] = await _balance.load(month);
         }
       }
       if (!await sameContext() ||
@@ -171,6 +149,8 @@ class WeeklyReportPlanService {
       final rows = <WeeklyReportRow>[];
       final missing = <String>[];
       final gapWarnings = <String>[];
+      final todayInWeek = !today.isBefore(start) && !today.isAfter(end);
+      String? excludedTodayReason;
       for (final snapshot in snapshots.values) {
         final monthKey = DateHelper.formatMonth(snapshot.month);
         if (!snapshot.isReady) {
@@ -182,16 +162,19 @@ class WeeklyReportPlanService {
         if (snapshot.reviewScope != scope) {
           return blocked('核对期间账号已变化，请重新生成周计划');
         }
-        final plan = snapshot.plan!;
-        if (plan.exceedsGapLimit) {
-          gapWarnings.add(
-            MonthlyReportBalance.gapAlertMessage(plan, prefix: monthKey),
-          );
+        if (todayInWeek &&
+            snapshot.excludedToday &&
+            snapshot.month.year == today.year &&
+            snapshot.month.month == today.month) {
+          excludedTodayReason = snapshot.excludedTodayReason;
         }
+        final plan = snapshot.plan!;
+        var monthHasRows = false;
         for (final pending in plan.pendingActual.entries) {
           final date = pending.key;
-          if (date.compareTo(startKey) < 0) {
-            return blocked('请先补填 $date 所在的一周', earlier: DateTime.parse(date));
+          if (date.compareTo(startKey) < 0 ||
+              date.compareTo(effectiveEndKey) > 0) {
+            continue;
           }
           final suggested = plan.suggestions[date];
           if (suggested == null || suggested <= 0) {
@@ -212,6 +195,12 @@ class WeeklyReportPlanService {
               suggested: suggested,
             ),
           );
+          monthHasRows = true;
+        }
+        if (monthHasRows && plan.exceedsGapLimit) {
+          gapWarnings.add(
+            MonthlyReportBalance.gapAlertMessage(plan, prefix: monthKey),
+          );
         }
       }
       if (missing.isNotEmpty) {
@@ -224,6 +213,7 @@ class WeeklyReportPlanService {
         rows: List.unmodifiable(rows),
         snapshotsByMonth: Map.unmodifiable(snapshots),
         gapWarnings: List.unmodifiable(gapWarnings),
+        excludedTodayReason: excludedTodayReason,
       );
     } catch (_) {
       return blocked('暂时无法生成周计划，请同步相关月份的考勤与华天工时后重试');

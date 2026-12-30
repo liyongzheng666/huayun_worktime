@@ -506,12 +506,17 @@ class WorkLogScreenState extends State<WorkLogScreen> {
             needsLogin || result.failureReason == BossSessionStatus.noSession;
       }
 
+      final selectedDate = _selectedDate;
       final authRevision = await storage.loadAuthRevision();
-      var plan = await planner.load(refreshMonth: refreshMonth);
+      var plan = await planner.load(
+        targetDate: selectedDate,
+        refreshMonth: refreshMonth,
+      );
       if (!mounted || !widget.isActive) return;
-      if (plan.earlierDate == null && needsLogin) {
+      if (needsLogin) {
         if (!await _promptBossLogin() || !mounted || !widget.isActive) return;
         plan = await planner.load(
+          targetDate: selectedDate,
           refreshMonth: (month) async {
             if (mounted && widget.isActive) {
               await _bossAutoRefresh.refreshIfStale(month, force: true);
@@ -520,10 +525,6 @@ class WorkLogScreenState extends State<WorkLogScreen> {
         );
       }
       if (!mounted || !widget.isActive) return;
-      if (plan.earlierDate case final earlier?) {
-        await _showEarlierUnreported(earlier);
-        return;
-      }
       if (plan.blockedReason case final reason?) {
         if (plan.blockingAnomalies.isNotEmpty) {
           await WeeklyReportDialog.showBlockedAnomalies(
@@ -548,7 +549,11 @@ class WorkLogScreenState extends State<WorkLogScreen> {
         return;
       }
       if (plan.rows.isEmpty) {
-        _showMessage('最近一周没有待填日报');
+        _showMessage(
+          plan.excludedTodayReason != null
+              ? '当前周没有待填日报（今日打卡尚未完成，已自动跳过）'
+              : '当前周没有待填日报',
+        );
         return;
       }
       final scope = plan.scope;
@@ -618,30 +623,6 @@ class WorkLogScreenState extends State<WorkLogScreen> {
       _weeklyProgress = null;
       if (mounted) setState(() {});
     }
-  }
-
-  Future<void> _showEarlierUnreported(DateTime earlier) async {
-    final go = await showDialog<bool>(
-      context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: const Text('请先补填更早的日报'),
-        content: Text(
-          '${DateHelper.formatDate(earlier)} 还有待填工时。'
-          '请先补齐这周的漏报，再填最近一周。',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialogContext, false),
-            child: const Text('稍后'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(dialogContext, true),
-            child: const Text('去补填'),
-          ),
-        ],
-      ),
-    );
-    if (go == true && mounted) await _selectDate(earlier);
   }
 
   Future<Map<String, Map<String, String>>?> _prepareWeeklyConstants(
@@ -1905,7 +1886,7 @@ class WorkLogScreenState extends State<WorkLogScreen> {
             key: const ValueKey('work-log-weekly-submit-action'),
             icon: Icons.date_range_outlined,
             title: '批量填本周',
-            subtitle: _weeklyProgress ?? '近一周均衡补填',
+            subtitle: _weeklyProgress ?? '当前周均衡补填',
             onTap: busy || _balanceLoading ? null : _submitWeek,
           ),
         ),
