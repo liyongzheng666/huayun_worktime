@@ -212,6 +212,53 @@ class WeeklyReportDialog {
                 '${MonthlyReportBalance.formatHundredths(total)} 小时',
                 style: Theme.of(dialogContext).textTheme.titleSmall,
               ),
+              if (plan.gapWarnings.isNotEmpty) ...[
+                const SizedBox(height: 10),
+                Container(
+                  key: const ValueKey('weekly-report-gap-alert'),
+                  width: double.infinity,
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: Theme.of(dialogContext).colorScheme.errorContainer,
+                    border: Border.all(
+                      color: Theme.of(dialogContext).colorScheme.error,
+                    ),
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      for (final warning in plan.gapWarnings)
+                        Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 2),
+                          child: Row(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Icon(
+                                Icons.warning_amber_rounded,
+                                size: 16,
+                                color: Theme.of(
+                                  dialogContext,
+                                ).colorScheme.error,
+                              ),
+                              const SizedBox(width: 6),
+                              Expanded(
+                                child: Text(
+                                  warning,
+                                  style: TextStyle(
+                                    color: Theme.of(
+                                      dialogContext,
+                                    ).colorScheme.onErrorContainer,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              ],
               for (final row in plan.rows) ...[
                 const Divider(height: 24),
                 _WeeklyReportPreviewRow(

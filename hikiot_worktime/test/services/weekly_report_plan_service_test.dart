@@ -116,17 +116,37 @@ void main() {
         '2026-08-28': 1040,
         '2026-08-30': 1040,
         '2026-08-31': 1040,
-        '2026-09-01': 790,
+        '2026-09-01': 800,
       },
     );
     expect(plan.rows.first.actual, 1042);
     expect(plan.snapshotsByMonth['2026-08']!.plan!.remainder, 5);
     final september = plan.snapshotsByMonth['2026-09']!;
+    expect(september.plan!.carryover, -1);
+    expect(plan.gapWarnings, isEmpty);
     expect(september.reportedByDate, {'2026-09-02': 830});
     expect((await balance.load(DateTime(2026, 9))).isReady, isFalse);
     expect(await balance.isCurrent(september), isTrue);
-    await saveReported('2026-09', {'2026-09-01': 7.9, '2026-09-02': 8.3});
+    await saveReported('2026-09', {'2026-09-01': 8.0, '2026-09-02': 8.3});
     expect(await balance.isCurrent(september), isFalse);
+  });
+
+  test('周报涉及月份均衡差距超 0.20 小时时返回警报并保留限幅后的周报建议', () async {
+    await seedMonth(DateTime(2026, 8));
+    await seedMonth(
+      DateTime(2026, 9),
+      actual: {1: 10.0, 2: 10.0},
+      reported: {'2026-09-02': 10.5},
+    );
+    await seedEntries(['2026-09-01']);
+
+    final plan = await service.load();
+    expect(plan.blockedReason, isNull);
+    expect(plan.rows, hasLength(1));
+    expect(plan.rows.single.suggested, 980);
+    expect(plan.gapWarnings, hasLength(1));
+    expect(plan.gapWarnings.single, contains('0.30 小时'));
+    expect(plan.gapWarnings.single, contains('超过 0.20 小时'));
   });
 
   test('更早的缓存月份有漏报，即使缺少旧 CSV 也先提醒补旧周', () async {

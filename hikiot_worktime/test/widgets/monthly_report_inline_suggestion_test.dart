@@ -288,7 +288,7 @@ void main() {
     expect(find.text('本日建议填报 10.50 小时'), findsOneWidget);
   });
 
-  testWidgets('工时更新通知自动重新读取，不自动采用', (tester) async {
+  testWidgets('工时更新通知自动重新读取，超 0.20 小时时按限幅建议并展示警报且不自动采用', (tester) async {
     final fixture = MonthlyBalanceFixture();
     await fixture.seed();
     var adopts = 0;
@@ -299,7 +299,13 @@ void main() {
       refreshedAt: fixture.now,
     );
     await tester.pumpAndSettle();
-    expect(find.text('本日建议填报 8.10 小时'), findsOneWidget);
+    expect(find.text('本日建议填报 10.30 小时'), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey('monthly-inline-gap-alert')),
+      findsOneWidget,
+    );
+    expect(find.textContaining('超过 0.20 小时'), findsOneWidget);
+    expect(find.text('采用本日建议'), findsOneWidget);
     expect(adopts, 0);
   });
 

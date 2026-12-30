@@ -184,7 +184,11 @@ class _MonthEndReportReviewState extends State<_MonthEndReportReview> {
                 style: Theme.of(context).textTheme.bodySmall,
               ),
               const SizedBox(height: 8),
-              const Text('基于已同步考勤和华天数据'),
+              Text(
+                _snapshot.excludedToday
+                    ? '基于已同步考勤和华天数据（不含今日未完成打卡）'
+                    : '基于已同步考勤和华天数据',
+              ),
               const SizedBox(height: 14),
               _metric('应填写（实际工时）', _hours(plan?.actualTotal)),
               _metric('华天已填写', _hours(plan?.reportedTotal)),
@@ -273,6 +277,9 @@ class _MonthEndReportReviewState extends State<_MonthEndReportReview> {
   }
 
   static String _nextAction(MonthlyReportPlan plan) {
+    if (plan.exceedsGapLimit && plan.problem == null) {
+      return MonthlyReportBalance.gapAlertMessage(plan);
+    }
     if (plan.remainingTotal < 0) {
       return '已填写超过实际工时，请核对并手动编辑已填日报。';
     }

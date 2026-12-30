@@ -174,19 +174,22 @@ void main() {
     expect(await storage.loadBossHours('2026-09'), isEmpty);
   });
 
-  test('已填日的多报和少报都计入未填额度', () async {
+  test('已填日的多报和少报都计入未填额度，单日偏差限 ±0.20 小时并超限报警', () async {
     hours(1, 10);
     hours(2, 10);
     await seed(reported: {'2026-09-01': 10.5});
-    expect((await service().load(month)).plan!.suggestions, {
-      '2026-09-02': 950,
-    });
+    final over = (await service().load(month)).plan!;
+    expect(over.suggestions, {'2026-09-02': 980});
+    expect(over.carryover, -30);
+    expect(over.exceedsGapLimit, isTrue);
+
     await storage.saveBossHours('2026-09', {
       '2026-09-01': 9.5,
     }, refreshedAt: now);
-    expect((await service().load(month)).plan!.suggestions, {
-      '2026-09-02': 1050,
-    });
+    final under = (await service().load(month)).plan!;
+    expect(under.suggestions, {'2026-09-02': 1020});
+    expect(under.carryover, 30);
+    expect(under.exceedsGapLimit, isTrue);
   });
 
   test('实际为休息零工时的已填记录同样扣除；已知零小时记录不当作未填', () async {
@@ -199,7 +202,9 @@ void main() {
     expect(result.plan!.actualTotal, 2000);
     expect(result.plan!.reportedTotal, 100);
     expect(result.plan!.pendingActual.keys, ['2026-09-02']);
-    expect(result.plan!.suggestions, {'2026-09-02': 1900});
+    expect(result.plan!.suggestions, {'2026-09-02': 1020});
+    expect(result.plan!.carryover, 880);
+    expect(result.plan!.exceedsGapLimit, isTrue);
   });
 
   test('考勤未知、缺日期和无有效团队均不给建议', () async {
@@ -276,20 +281,93 @@ void main() {
     );
   });
 
-  test('今日仅上班卡未下班时明确拒绝，手动已完成工时可以参与', () async {
+  test('今日仅上班卡且未填报时自动跳过今天按昨天均衡；已填报则拦截；完成后重新纳入', () async {
+    hours(1, 10.42);
+    hours(2, 10.38);
     hours(3, 10);
     actual['2026-09-03']!['checkOut'] = null;
     await seed();
-    final incomplete = await service().load(month);
-    expect(incomplete.isReady, isFalse);
-    expect(incomplete.unavailableReason, contains('尚未取得下班打卡'));
+
+    // 1. 今天仅打上班卡且华天未填报：自动跳过 9-03，仅按 9-01~9-02 均衡
+    final skipped = await service().load(month);
+    expect(skipped.isReady, isTrue, reason: skipped.unavailableReason);
+    expect(skipped.excludedToday, isTrue);
+    expect(skipped.excludedTodayReason, contains('尚未取得下班打卡'));
+    expect(skipped.balancedThrough, DateTime(2026, 9, 2));
+    expect(skipped.plan!.actualTotal, 2080);
+    expect(skipped.plan!.suggestions, {'2026-09-01': 1040, '2026-09-02': 1040});
+
+    // 2. 今天提前在华天填报了工时但尚未下班打卡：仍拒绝均衡
+    await storage.saveBossHours('2026-09', {'2026-09-03': 8.0}, refreshedAt: now);
+    final blocked = await service().load(month);
+    expect(blocked.isReady, isFalse);
+    expect(blocked.unavailableReason, contains('已有填报'));
+    expect(blocked.unavailableReason, contains('尚未取得下班打卡'));
+
+    // 3. 清空今日填报后，模拟下班卡到达，旧快照自动失效并纳入今日
+    await storage.saveBossHours('2026-09', {}, refreshedAt: now);
+    actual['2026-09-03']!['checkOut'] = '19:00';
+    await storage.saveMonthlyData(team, '2026-09', actual);
+    expect(await service().isCurrent(skipped), isFalse);
+    final afterPunchOut = await service().load(month);
+    expect(afterPunchOut.excludedToday, isFalse);
+    expect(afterPunchOut.balancedThrough, DateTime(2026, 9, 3));
+    expect(afterPunchOut.plan!.actualTotal, 3080);
+
+    // 4. 恢复单边缺卡后，手动出差标记可重新纳入今日
+    actual['2026-09-03']!['checkOut'] = null;
+    await storage.saveMonthlyData(team, '2026-09', actual);
     await storage.saveSingleCalendarMark(team, '2026-09-03', {
       'type': AppConstants.typeBusinessTrip,
       'isManual': true,
       'isCustomHours': false,
     });
     final completed = await service().load(month);
-    expect(completed.plan!.actualTotal, 800);
+    expect(completed.excludedToday, isFalse);
+    expect(completed.plan!.actualTotal, 2880);
+  });
+
+  test('本月1号今日未下班且未填报，或今日考勤未确认且未填报时自动跳过今天', () async {
+    now = DateTime(2026, 9, 1, 10);
+    hours(1, 0);
+    actual['2026-09-01']!['checkIn'] = '08:30';
+    actual['2026-09-01']!['checkOut'] = null;
+    await seed();
+
+    final firstDay = await service().load(month);
+    expect(firstDay.isReady, isTrue, reason: firstDay.unavailableReason);
+    expect(firstDay.excludedToday, isTrue);
+    expect(firstDay.balancedThrough, isNull);
+    expect(firstDay.plan!.actualTotal, 0);
+    expect(firstDay.plan!.suggestions, isEmpty);
+
+    // 9-03 今日考勤尚未确认且未填报：跳过今天按 9-01~9-02 均衡
+    now = DateTime(2026, 9, 3, 9);
+    hours(1, 10.0);
+    hours(2, 10.0);
+    actual['2026-09-03']!['dataSourceStatus'] = 'unknown';
+    await seed();
+    final unconfirmedToday = await service().load(month);
+    expect(unconfirmedToday.isReady, isTrue);
+    expect(unconfirmedToday.excludedToday, isTrue);
+    expect(unconfirmedToday.excludedTodayReason, contains('考勤尚未确认'));
+    expect(unconfirmedToday.balancedThrough, DateTime(2026, 9, 2));
+    expect(unconfirmedToday.plan!.actualTotal, 2000);
+  });
+
+  test('最后工作日白天今日未下班时，正常小尾差不提前触发月底舍弃提醒', () async {
+    now = DateTime(2026, 9, 30, 10);
+    hours(1, 10.42);
+    actual['2026-09-30']!['checkIn'] = '08:30';
+    actual['2026-09-30']!['checkOut'] = null;
+    await seed();
+
+    final morning = await service().load(month);
+    expect(morning.isReady, isTrue);
+    expect(morning.excludedToday, isTrue);
+    expect(morning.isMonthEnd, isTrue);
+    expect(morning.isFinalMonthEnd, isFalse);
+    expect(morning.showMonthEndReminder, isFalse);
   });
 
   test('未来日期不参与建议，已有未来填报须先核对', () async {
@@ -440,11 +518,15 @@ void main() {
     expect(MonthlyReportBalanceService.formatHundredths(-50), '-0.50');
   });
 
-  test('待填工时被已填多报完全抵扣时月末提醒核对零额度', () async {
+  test('待填工时被已填多报完全抵扣（在 ±0.20 小时内）时月末提醒核对零额度', () async {
     now = DateTime(2026, 9, 30, 19);
     hours(1, 10);
-    hours(2, 10);
-    await seed(reported: {'2026-09-01': 20});
+    hours(2, 0.2);
+    await seed(reported: {'2026-09-01': 10.2});
+    await storage.saveSingleCalendarMark(team, '2026-09-02', {
+      'isManual': false,
+      'anomalyDismissed': true,
+    });
     final result = await service().load(month);
     expect(result.plan!.problem, isNull);
     expect(result.plan!.suggestions, {'2026-09-02': 0});

@@ -25,6 +25,9 @@ class MonthlyReportSnapshot {
     this.unavailableReason,
     this.reviewScope,
     this.completedThrough,
+    this.balancedThrough,
+    this.excludedToday = false,
+    this.excludedTodayReason,
     this.reportedByDate = const {},
     this.unhandledAnomalies = const [],
   });
@@ -37,6 +40,15 @@ class MonthlyReportSnapshot {
   final int bossRevision;
   final String? reviewScope;
   final DateTime? completedThrough;
+
+  /// 实际参与本次均衡的最后日期；若本月 1 号且今日未完成而被跳过，则为 null。
+  final DateTime? balancedThrough;
+
+  /// 今日是否因考勤尚未完成且华天未填报而被排除在本次均衡之外。
+  final bool excludedToday;
+
+  /// 今日被排除的原因说明（仅 [excludedToday] 为 true 时有值）。
+  final String? excludedTodayReason;
   final Map<String, int> reportedByDate;
 
   /// 拦截本次均衡的未处理问题日期清单（用于弹窗直接提供纠正/确认入口）。
@@ -52,24 +64,36 @@ class MonthlyReportSnapshot {
   bool get isMonthEnd =>
       !DateTime(asOf.year, asOf.month, asOf.day).isBefore(lastWorkday);
 
+  /// 已到月底且今日未因打卡未完成被跳过，可作为最终月底尾差核对口径。
+  bool get isFinalMonthEnd => isMonthEnd && !excludedToday;
+
   /// 核对收据对应用户看到的摘要，排除易变的缓存版本/刷新时间。
   String get reviewSignature => jsonEncode([
     reviewScope,
     DateHelper.formatMonth(month),
     DateHelper.formatDate(lastWorkday),
+    excludedToday,
+    balancedThrough == null ? null : DateHelper.formatDate(balancedThrough!),
     isReady,
     unavailableReason,
     plan?.actualTotal,
     plan?.reportedTotal,
     plan?.problem?.name,
+    plan?.exceedsGapLimit,
     plan?.pendingActual.length,
   ]);
 
   bool get showMonthEndReminder {
     if (!isMonthEnd) return false;
-    return !isReady ||
-        plan!.problem != null ||
-        plan!.remainder > 0 ||
+    if (!isReady) return true;
+    if (excludedToday) {
+      // 最后工作日白天今天尚未下班：前序已有问题或超 0.20H 警报仍提醒，
+      // 正常小尾差不提前催促舍弃，等今晚下班卡补齐后再核对。
+      return plan!.problem != null || plan!.exceedsGapLimit;
+    }
+    return plan!.problem != null ||
+        plan!.exceedsGapLimit ||
+        plan!.carryover != 0 ||
         plan!.suggestions.values.any((hours) => hours == 0);
   }
 }
@@ -258,6 +282,8 @@ class MonthlyReportBalanceService {
       final actual = <String, int>{};
       final reported = <String, int>{};
       final blockingAnomalies = <AttendanceAnomaly>[];
+      var excludedToday = false;
+      String? excludedTodayReason;
       for (var day = 1; day <= monthEnd.day; day++) {
         final date = DateTime(month.year, month.month, day);
         final key = DateHelper.formatDate(date);
@@ -268,32 +294,84 @@ class MonthlyReportBalanceService {
         if (reportedValue == null) {
           return unavailable('$key 的华天已填工时异常，请重新同步');
         }
+        // 0 小时的已知记录也属于已填日志，不能推荐再创建一条。
+        final isReported = reportedValue > 0 || objectIds.containsKey(key);
         if (date.isAfter(end)) {
           // 批量补填只均衡已结束的日期。当天考勤和已填额度留在今日。
-          if (date.isAfter(today) &&
-              (reportedValue > 0 || objectIds.containsKey(key))) {
+          if (date.isAfter(today) && isReported) {
             return unavailable('$key 已有填报，但实际工时尚未完成，暂不能平衡');
           }
           continue;
         }
 
+        final isToday = DateHelper.isSameDay(date, today);
         final value = merged[key];
         final fullyCorrected = CalendarMarkMerge.isFullyCorrected(value);
-        if (value == null ||
-            (!fullyCorrected &&
-                value['isManual'] != true &&
+        final isAttendanceConfirmed =
+            value != null &&
+            (fullyCorrected ||
+                value['isManual'] == true ||
                 SmartDayTypeHelper.parseDataSourceStatus(
                       value[SmartDayTypeHelper.dataSourceStatusKey],
-                    ) !=
-                    DayDataSourceStatus.apiConfirmed)) {
+                    ) ==
+                    DayDataSourceStatus.apiConfirmed);
+        final effIn = value == null
+            ? null
+            : CalendarMarkMerge.effectiveCheckIn(value);
+        final effOut = value == null
+            ? null
+            : CalendarMarkMerge.effectiveCheckOut(value);
+        final todayIncomplete =
+            isToday &&
+            (!isAttendanceConfirmed ||
+                (!fullyCorrected && _hasPunch(effIn) != _hasPunch(effOut)));
+
+        if (todayIncomplete) {
+          if (!bossSnapshot.confirmedDates.contains(key)) {
+            return unavailable('$key 的华天已填报状态待确认，请刷新本月华天工时');
+          }
+          if (verifiedScope != null && !bossSnapshot.ownedDates.contains(key)) {
+            return unavailable('$key 的华天工时尚未与当前账号核对，请刷新本月华天工时');
+          }
+          if (isReported) {
+            final missingAnomaly = value == null
+                ? null
+                : AttendanceAnomalyDetector.detectDay(
+                    dateStr: key,
+                    dayData: value,
+                    baseline: anomalyContext.baseline,
+                    settings: anomalyContext.settings,
+                    now: moment,
+                  );
+            final reason = !isAttendanceConfirmed
+                ? '$key 已有填报，但考勤尚未确认，请先同步本月考勤'
+                : _hasPunch(effIn) && !_hasPunch(effOut)
+                ? '$key 已有填报，但尚未取得下班打卡，实际工时未完成，请完成后刷新'
+                : '$key 已有填报，但打卡不完整，实际工时无法确认，请核对后刷新';
+            return unavailable(
+              reason,
+              unhandledAnomalies: missingAnomaly == null
+                  ? const []
+                  : [missingAnomaly],
+            );
+          }
+          // 今日尚未完成打卡且华天未填报：自动跳过今天，按今天之前的已完成日期均衡。
+          excludedToday = true;
+          excludedTodayReason = !isAttendanceConfirmed
+              ? '今日（$key）考勤尚未确认且未填报，暂未计入本次均衡，后续再补填'
+              : _hasPunch(effIn) && !_hasPunch(effOut)
+              ? '今日（$key）尚未取得下班打卡且未填报，暂未计入本次均衡，后续再补填'
+              : '今日（$key）打卡尚不完整且未填报，暂未计入本次均衡，后续再补填';
+          continue;
+        }
+
+        if (!isAttendanceConfirmed) {
           return unavailable('$key 的考勤尚未确认，请先同步本月考勤');
         }
         final type = value['type'];
         if (!_isKnownType(type)) {
           return unavailable('$key 的工作日类型无法确认，请核对考勤');
         }
-        final effIn = CalendarMarkMerge.effectiveCheckIn(value);
-        final effOut = CalendarMarkMerge.effectiveCheckOut(value);
         if (!fullyCorrected && _hasPunch(effIn) != _hasPunch(effOut)) {
           final missingAnomaly = AttendanceAnomalyDetector.detectDay(
             dateStr: key,
@@ -303,9 +381,7 @@ class MonthlyReportBalanceService {
             now: moment,
           );
           return unavailable(
-            DateHelper.isSameDay(date, today) && _hasPunch(effIn)
-                ? '$key 尚未取得下班打卡，实际工时未完成，请完成后刷新'
-                : '$key 的打卡不完整，实际工时无法确认，请核对后刷新',
+            '$key 的打卡不完整，实际工时无法确认，请核对后刷新',
             unhandledAnomalies: missingAnomaly == null
                 ? const []
                 : [missingAnomaly],
@@ -323,8 +399,6 @@ class MonthlyReportBalanceService {
         if (verifiedScope != null && !bossSnapshot.ownedDates.contains(key)) {
           return unavailable('$key 的华天工时尚未与当前账号核对，请刷新本月华天工时');
         }
-        // 0 小时的已知记录也属于已填日志，不能推荐再创建一条。
-        final isReported = reportedValue > 0 || objectIds.containsKey(key);
         if (isReported) {
           reported[key] = reportedValue;
         } else {
@@ -361,6 +435,11 @@ class MonthlyReportBalanceService {
       if (revision != StorageService.bossHoursRevision) {
         return unavailable('读取期间华天工时已更新，请刷新建议');
       }
+      final DateTime? balancedThrough = excludedToday
+          ? (today.day > 1
+                ? DateTime(month.year, month.month, today.day - 1)
+                : null)
+          : end;
       final plan = MonthlyReportBalance.calculate(
         actualByDate: actual,
         reportedByDate: reported,
@@ -372,13 +451,19 @@ class MonthlyReportBalanceService {
         plan: plan,
         reviewScope: jsonEncode([team, person]),
         completedThrough: completedThrough,
+        balancedThrough: balancedThrough,
+        excludedToday: excludedToday,
+        excludedTodayReason: excludedTodayReason,
         reportedByDate: Map.unmodifiable(reported),
         bossRevision: revision,
         fingerprint: jsonEncode([
           team,
           person,
           monthKey,
-          DateHelper.formatDate(end),
+          balancedThrough == null
+              ? null
+              : DateHelper.formatDate(balancedThrough),
+          excludedToday,
           DateHelper.formatDate(lastWorkday),
           actual,
           reported,

@@ -190,6 +190,10 @@ class MonthlyReportReminderState extends State<MonthlyReportReminder>
         snapshot == null ||
         _isMuted(snapshot) ||
         !snapshot.isMonthEnd ||
+        (snapshot.excludedToday &&
+            snapshot.isReady &&
+            snapshot.plan!.problem == null &&
+            !snapshot.plan!.exceedsGapLimit) ||
         ModalRoute.of(context)?.isCurrent != true) {
       return;
     }
@@ -322,6 +326,9 @@ class MonthlyReportReminderState extends State<MonthlyReportReminder>
     }
     final plan = snapshot.plan!;
     final format = MonthlyReportBalance.formatHundredths;
+    if (plan.problem == null && plan.exceedsGapLimit) {
+      return MonthlyReportBalance.gapAlertMessage(plan);
+    }
     if (plan.problem == null && plan.suggestions.values.contains(0)) {
       final remainder = plan.remainder > 0
           ? '尚余 ${format(plan.remainder)} 小时尾差，月底不足 0.10 小时的部分可舍弃。'
@@ -340,8 +347,12 @@ class MonthlyReportReminderState extends State<MonthlyReportReminder>
         '待分配 ${format(plan.remainingTotal)} 小时超出未填日期可容纳的工时，'
             '请手动核对并编辑已填日志。',
       null =>
-        '本月尚余 ${format(plan.remainder)} 小时尾差。'
-            '月底可凑整，剩余不足 0.10 小时可舍弃。',
+        plan.carryover < 0
+            ? '本月已填比实际多 ${format(plan.carryover.abs())} 小时，请核对已填日志。'
+            : plan.carryover >= 10
+            ? '本月尚余 ${format(plan.carryover)} 小时未分配，请核对未填日期或已填日志。'
+            : '本月尚余 ${format(plan.carryover)} 小时尾差。'
+                  '月底可凑整，剩余不足 0.10 小时可舍弃。',
     };
   }
 

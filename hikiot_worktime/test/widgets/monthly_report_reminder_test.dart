@@ -158,8 +158,8 @@ void main() {
   testWidgets('待填额度只能分配零工时时提示核对已有日志并保留尾差信息', (tester) async {
     service.value = snapshot(
       plan: MonthlyReportBalance.calculate(
-        actualByDate: {'2026-10-01': 1000, '2026-10-02': 1000},
-        reportedByDate: {'2026-10-01': 2000},
+        actualByDate: {'2026-10-01': 1000, '2026-10-02': 20},
+        reportedByDate: {'2026-10-01': 1020},
       ),
     );
     await open(tester);
@@ -168,8 +168,8 @@ void main() {
     service.value = snapshot(
       fingerprint: 'zero-with-remainder',
       plan: MonthlyReportBalance.calculate(
-        actualByDate: {'2026-10-01': 1000, '2026-10-02': 1006},
-        reportedByDate: {'2026-10-01': 2000},
+        actualByDate: {'2026-10-01': 1000, '2026-10-02': 20},
+        reportedByDate: {'2026-10-01': 1014},
       ),
     );
     await key.currentState!.refresh();

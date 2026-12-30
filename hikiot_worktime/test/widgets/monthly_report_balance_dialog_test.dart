@@ -2,7 +2,10 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hikiot_worktime/models/monthly_report_balance.dart';
 import 'package:hikiot_worktime/services/monthly_report_balance_service.dart';
+import 'package:hikiot_worktime/services/weekly_report_plan_service.dart';
+import 'package:hikiot_worktime/utils/work_log_csv_parser.dart';
 import 'package:hikiot_worktime/widgets/monthly_report_balance_dialog.dart';
+import 'package:hikiot_worktime/widgets/weekly_report_dialog.dart';
 
 const _actual = {'2026-11-01': 1042, '2026-11-02': 1037, '2026-11-03': 1041};
 
@@ -11,10 +14,16 @@ MonthlyReportSnapshot _snapshot({
   Map<String, int> reported = const {},
   String? unavailableReason,
   bool monthEnd = false,
+  DateTime? balancedThrough,
+  bool excludedToday = false,
+  String? excludedTodayReason,
 }) => MonthlyReportSnapshot(
   month: DateTime(2026, 11),
   asOf: DateTime(2026, 11, monthEnd ? 30 : 10),
   lastWorkday: DateTime(2026, 11, 30),
+  balancedThrough: balancedThrough,
+  excludedToday: excludedToday,
+  excludedTodayReason: excludedTodayReason,
   plan: MonthlyReportBalance.calculate(
     actualByDate: actual,
     reportedByDate: reported,
@@ -110,14 +119,14 @@ void main() {
     expect(find.text('本次建议合计'), findsNothing);
   });
 
-  testWidgets('多报已超过实际总量时显示负差额并提示手动编辑已有日报', (tester) async {
+  testWidgets('多报且无待填日期时显示负差额并提示手动编辑已有日报', (tester) async {
     await _open(
       tester,
       _snapshot(
-        actual: const {'2026-11-01': 1000, '2026-11-02': 1000},
-        reported: const {'2026-11-01': 2100},
+        actual: const {'2026-11-01': 1000},
+        reported: const {'2026-11-01': 1100},
       ),
-      selectedDate: '2026-11-02',
+      selectedDate: '2026-11-01',
     );
     expect(find.text('-1.00 小时'), findsOneWidget);
     expect(find.textContaining('未填日期无法继续抵扣'), findsOneWidget);
@@ -125,7 +134,7 @@ void main() {
     expect(find.byType(FilledButton), findsNothing);
   });
 
-  testWidgets('没有未填日期但仍有差额时提示核对已有日报', (tester) async {
+  testWidgets('没有未填日期但仍有超 0.20 小时差额时提示核对已有日报', (tester) async {
     await _open(
       tester,
       _snapshot(
@@ -137,7 +146,7 @@ void main() {
     expect(find.byType(FilledButton), findsNothing);
   });
 
-  testWidgets('已填日期没有采用入口，差额只进入其他未填日期', (tester) async {
+  testWidgets('已填日期没有采用入口，差额在 ±0.20 小时内进入其他未填日期，超限则警报并保留限幅建议', (tester) async {
     await _open(
       tester,
       _snapshot(
@@ -146,30 +155,71 @@ void main() {
       ),
       selectedDate: '2026-11-01',
     );
-    expect(find.text('建议 10.50'), findsOneWidget);
+    expect(find.text('建议 10.20'), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey('monthly-balance-gap-alert')),
+      findsOneWidget,
+    );
+    expect(find.textContaining('超过 0.20 小时'), findsOneWidget);
     expect(find.textContaining('所选日期不在本次待填建议中'), findsOneWidget);
     expect(find.byType(FilledButton), findsNothing);
   });
 
-  testWidgets('补差超出日容量时提示手动核对，不提供超额采用入口', (tester) async {
-    await _open(
+  testWidgets('差额超过 0.20 小时触发警报时，仍按 ±0.20 小时限幅给出建议并允许采用', (tester) async {
+    final answer = await _open(
       tester,
       _snapshot(
-        actual: const {'2026-11-01': 2400, '2026-11-02': 2000},
-        reported: const {'2026-11-01': 0},
+        actual: const {'2026-11-01': 1000, '2026-11-02': 1000},
+        reported: const {'2026-11-01': 1050},
       ),
       selectedDate: '2026-11-02',
     );
-    expect(find.textContaining('超出未填日期的可分配范围'), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey('monthly-balance-gap-alert')),
+      findsOneWidget,
+    );
+    expect(find.textContaining('欠缺（多填）0.30 小时'), findsOneWidget);
+    expect(find.text('建议 9.80'), findsOneWidget);
+    await tester.tap(find.text('采用 2026-11-02 建议'));
+    await tester.pumpAndSettle();
+    expect(answer.value, 980);
+  });
+
+  testWidgets('今日未下班被跳过时显示截至昨天与温和提示；选历史日可采用，选今日提示暂未计入', (tester) async {
+    final answer = await _open(
+      tester,
+      _snapshot(
+        balancedThrough: DateTime(2026, 11, 9),
+        excludedToday: true,
+        excludedTodayReason: '今日（2026-11-10）尚未取得下班打卡且未填报，暂未计入本次均衡，后续再补填',
+      ),
+      selectedDate: '2026-11-02',
+    );
+    expect(find.text('2026-11 · 截至 2026-11-09'), findsOneWidget);
+    expect(find.textContaining('暂未计入本次均衡'), findsOneWidget);
+    await tester.tap(find.text('采用 2026-11-02 建议'));
+    await tester.pumpAndSettle();
+    expect(answer.value, 1040);
+
+    await _open(
+      tester,
+      _snapshot(
+        balancedThrough: DateTime(2026, 11, 9),
+        excludedToday: true,
+        excludedTodayReason: '今日（2026-11-10）尚未取得下班打卡且未填报，暂未计入本次均衡，后续再补填',
+      ),
+      selectedDate: '2026-11-10',
+    );
     expect(find.byType(FilledButton), findsNothing);
+    expect(find.textContaining('暂未计入本次均衡'), findsNWidgets(2));
   });
 
   testWidgets('零建议保留在预览中并提示无需提交零工时日志', (tester) async {
     await _open(
       tester,
       _snapshot(
-        actual: const {'2026-11-01': 100, '2026-11-02': 100},
-        reported: const {'2026-11-01': 200},
+        actual: const {'2026-11-01': 100, '2026-11-02': 20},
+        reported: const {'2026-11-01': 120},
       ),
       selectedDate: '2026-11-02',
     );
@@ -220,5 +270,87 @@ void main() {
     await tester.pumpAndSettle();
     expect(answer.value, 1000);
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('窄屏大字展示超 0.20 小时警报与今日跳过说明无溢出，周报确认弹窗同步展示警报', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(320, 900));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final answer = await _open(
+      tester,
+      _snapshot(
+        actual: const {'2026-11-01': 1000, '2026-11-02': 1000},
+        reported: const {'2026-11-01': 1050},
+        balancedThrough: DateTime(2026, 11, 9),
+        excludedToday: true,
+        excludedTodayReason: '今日（2026-11-10）尚未取得下班打卡且未填报，暂未计入本次均衡，后续再补填',
+      ),
+      selectedDate: '2026-11-02',
+      textScale: 2,
+    );
+    expect(
+      find.byKey(const ValueKey('monthly-balance-gap-alert')),
+      findsOneWidget,
+    );
+    expect(tester.takeException(), isNull);
+    await tester.tap(find.text('采用 2026-11-02 建议'));
+    await tester.pumpAndSettle();
+    expect(answer.value, 980);
+
+    bool? weeklyConfirmed;
+    await tester.pumpWidget(
+      MaterialApp(
+        builder: (context, child) => MediaQuery(
+          data: MediaQuery.of(
+            context,
+          ).copyWith(textScaler: const TextScaler.linear(2)),
+          child: child!,
+        ),
+        home: Builder(
+          builder: (context) => Scaffold(
+            body: ElevatedButton(
+              onPressed: () async {
+                weeklyConfirmed = await WeeklyReportDialog.confirm(
+                  context: context,
+                  plan: WeeklyReportPlan(
+                    start: DateTime(2026, 11, 1),
+                    end: DateTime(2026, 11, 7),
+                    rows: const [
+                      WeeklyReportRow(
+                        entry: WorkLogEntry(
+                          date: '2026-11-02',
+                          projectName: '项目A',
+                          workType: '研发',
+                          stage: '开发',
+                          activity: '编码',
+                          title: '日报',
+                          content: '内容',
+                        ),
+                        actual: 1000,
+                        suggested: 980,
+                      ),
+                    ],
+                    gapWarnings: const [
+                      '2026-11 警报：已按单日 ±0.20 小时上限分配，均衡后仍欠缺（多填）0.30 小时（超过 0.20 小时），请核对已填日报或由后续工作日继续抵扣。',
+                    ],
+                  ),
+                  constantsByProject: const {
+                    '项目A': {'projectName': '项目A', 'auditorName': '审核人'},
+                  },
+                );
+              },
+              child: const Text('打开周报'),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('打开周报'));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('weekly-report-gap-alert')), findsOneWidget);
+    expect(find.textContaining('0.30 小时'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await tester.tap(find.text('确认填报 1 份'));
+    await tester.pumpAndSettle();
+    expect(weeklyConfirmed, isTrue);
   });
 }

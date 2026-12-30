@@ -1,4 +1,5 @@
 import '../models/attendance_anomaly.dart';
+import '../models/monthly_report_balance.dart';
 import '../utils/date_helper.dart';
 import '../utils/work_log_csv_parser.dart';
 import '../utils/work_log_submit_script.dart';
@@ -30,6 +31,7 @@ class WeeklyReportPlan {
     this.earlierDate,
     this.snapshotsByMonth = const {},
     this.blockingAnomalies = const [],
+    this.gapWarnings = const [],
   });
 
   final DateTime start;
@@ -42,6 +44,9 @@ class WeeklyReportPlan {
 
   /// 拦截本次周报的未处理问题日期清单，供弹窗直接纠偏或确认。
   final List<AttendanceAnomaly> blockingAnomalies;
+
+  /// 均衡后存在超 0.20 小时结转差距时的警报文案（不阻塞提交，由用户确认）。
+  final List<String> gapWarnings;
 }
 
 /// 检查较早漏报后，取前七个自然日内的逐日月度均衡建议。
@@ -165,6 +170,7 @@ class WeeklyReportPlanService {
 
       final rows = <WeeklyReportRow>[];
       final missing = <String>[];
+      final gapWarnings = <String>[];
       for (final snapshot in snapshots.values) {
         final monthKey = DateHelper.formatMonth(snapshot.month);
         if (!snapshot.isReady) {
@@ -177,6 +183,11 @@ class WeeklyReportPlanService {
           return blocked('核对期间账号已变化，请重新生成周计划');
         }
         final plan = snapshot.plan!;
+        if (plan.exceedsGapLimit) {
+          gapWarnings.add(
+            MonthlyReportBalance.gapAlertMessage(plan, prefix: monthKey),
+          );
+        }
         for (final pending in plan.pendingActual.entries) {
           final date = pending.key;
           if (date.compareTo(startKey) < 0) {
@@ -212,6 +223,7 @@ class WeeklyReportPlanService {
         scope: scope,
         rows: List.unmodifiable(rows),
         snapshotsByMonth: Map.unmodifiable(snapshots),
+        gapWarnings: List.unmodifiable(gapWarnings),
       );
     } catch (_) {
       return blocked('暂时无法生成周计划，请同步相关月份的考勤与华天工时后重试');

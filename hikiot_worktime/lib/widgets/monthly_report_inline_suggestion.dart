@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import '../models/monthly_report_balance.dart';
 import '../services/monthly_report_balance_service.dart';
 import '../services/storage_service.dart';
+import '../utils/date_helper.dart';
 
 /// 填报工时旁直接展示所选日期的整月分配结果；明确采用后才交给原确认框。
 class MonthlyReportInlineSuggestion extends StatefulWidget {
@@ -204,10 +205,28 @@ class _MonthlyReportInlineSuggestionState
             else if (plan == null)
               Text(snapshot?.unavailableReason ?? '月度数据尚未确认，请刷新建议')
             else ...[
+              if (snapshot!.excludedToday) ...[
+                Text(
+                  snapshot.balancedThrough == null
+                      ? '本月暂无已完成日期，今日尚未完成打卡'
+                      : '今日未完成打卡，当前按截至 '
+                            '${DateHelper.formatDate(snapshot.balancedThrough!)} 均衡',
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+                const SizedBox(height: 4),
+              ],
               if (plan.problem != null)
                 Text(_problemText(plan))
               else if (suggestion == null)
-                const Text('该日期不在未填建议中，请核对所选日期与已填状态')
+                Text(
+                  snapshot.excludedToday &&
+                          widget.date ==
+                              DateHelper.formatDate(
+                                DateHelper.getWorkDate(now: snapshot.asOf),
+                              )
+                      ? '今日尚未完成下班打卡，暂未计入本次均衡，待下班后再补填'
+                      : '该日期不在未填建议中，请核对所选日期与已填状态',
+                )
               else if (suggestion <= 0)
                 const Text('本日建议为 0.00 小时，请核对已填日志，无需提交零工时日志')
               else
@@ -223,14 +242,36 @@ class _MonthlyReportInlineSuggestionState
                   Text('本月实际 ${_hours(plan.actualTotal)} 小时'),
                   Text('已填 ${_hours(plan.reportedTotal)} 小时'),
                   Text('待分配 ${_hours(plan.remainingTotal)} 小时'),
-                  Text('尾差 ${_hours(plan.remainder)} 小时'),
+                  Text(
+                    plan.carryover >= 0
+                        ? '尾差 ${_hours(plan.carryover)} 小时'
+                        : '欠缺 ${_hours(plan.carryover.abs())} 小时',
+                  ),
                 ],
               ),
-              if (plan.remainder > 0)
+              if (plan.problem == null && plan.exceedsGapLimit) ...[
+                const SizedBox(height: 6),
                 Text(
-                  snapshot!.showMonthEndReminder
+                  MonthlyReportBalance.gapAlertMessage(plan),
+                  key: const ValueKey('monthly-inline-gap-alert'),
+                  style: TextStyle(
+                    color: Theme.of(context).colorScheme.error,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ] else if (plan.problem == null && plan.carryover > 0)
+                Text(
+                  snapshot.isFinalMonthEnd && plan.carryover < 10
                       ? '月底核对：剩余不足 0.10 小时的尾差可最终舍弃。'
+                      : plan.carryover >= 10
+                      ? '结余 ${_hours(plan.carryover)} 小时（≤0.20 小时），将留待后续工作日补平。'
                       : '尾差先保留，到本月最后一个工作日再核对。',
+                )
+              else if (plan.problem == null && plan.carryover < 0)
+                Text(
+                  snapshot.isFinalMonthEnd
+                      ? '月底核对：已填比实际多 ${_hours(plan.carryover.abs())} 小时，请核对已填日报。'
+                      : '暂多填 ${_hours(plan.carryover.abs())} 小时（≤0.20 小时），将留待后续工作日抵扣。',
                 ),
             ],
             const SizedBox(height: 6),
